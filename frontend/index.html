@@ -1,0 +1,520 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#EFF4F9" />
+  <meta name="description" content="Krikbuzz Live: Real-time cricket match centre with live ball-by-ball commentary, over-by-over scorecards, predictions, moderated fan chat, and daily Top 10 AI cricket news." />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <title>Krikbuzz Live — Real-Time Cricket Match Centre</title>
+
+  <!-- Classic application typography -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;600;700;800&family=Roboto+Mono:wght@400;500;700&display=swap" rel="stylesheet" />
+
+  <!-- Load Tailwind before applying its runtime configuration. -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="./tailwind.config.js"></script>
+
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body class="min-h-screen flex flex-col bg-obsidian text-slate-800 pb-20 md:pb-10">
+
+  <a href="#mainContent" class="skip-link">Skip to main content</a>
+
+  <!-- Network Offline Detector Banner -->
+  <div id="networkOfflineBanner" role="status" class="hidden bg-goldHit/15 border-b border-goldHit/40 text-goldHit text-xs font-semibold text-center py-1.5 px-3">
+    You are offline — showing cached Krikbuzz Live scores, scorecards &amp; Daily Top 10 news.
+  </div>
+
+  <!-- Wicket / Milestone Floating Banner -->
+  <div id="alertBanner" role="alert" aria-live="assertive" class="hidden fixed top-16 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-md pop-in">
+    <div id="alertBannerInner" class="rounded-xl border border-crimsonLive/60 bg-surface/95 backdrop-blur-md px-4 py-3 shadow-2xl flex items-center justify-between gap-3">
+      <div class="flex items-center gap-3 min-w-0">
+        <span id="alertBannerIcon" class="w-9 h-9 rounded-full flex items-center justify-center font-black text-sm shrink-0 bg-crimsonLive/20 text-crimsonLive border border-crimsonLive/50">W</span>
+        <div class="min-w-0">
+          <p id="alertBannerTitle" class="text-sm font-extrabold text-white leading-tight truncate">WICKET!</p>
+          <p id="alertBannerDesc" class="text-xs text-slate-300 mt-0.5 truncate"></p>
+        </div>
+      </div>
+      <button onclick="dismissAlertBanner()" aria-label="Dismiss notification" class="text-slate-400 hover:text-white p-1.5 rounded-lg shrink-0">&times;</button>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toastContainer" aria-live="polite" class="fixed bottom-20 md:bottom-6 right-4 z-50 flex flex-col gap-2 max-w-sm w-[calc(100%-2rem)] pointer-events-none"></div>
+
+  <!-- ==================== 1. TOP STICKY HEADER ==================== -->
+  <header class="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-slateline app-header">
+    <div class="max-w-screen-2xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
+      <!-- Brand Logo -->
+      <button onclick="navigateView('home')" class="flex items-center gap-2 min-w-0 text-left group">
+        <div class="w-9 h-9 rounded-lg bg-gradient-to-br from-emeraldLive to-cyanAI flex items-center justify-center shadow-sm shrink-0">
+          <svg class="w-5 h-5 text-white" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
+            <circle cx="12" cy="12" r="9"/>
+            <path d="M8.5 5.5c2 3.5 2 9.5 0 13M15.5 5.5c-2 3.5-2 9.5 0 13" stroke-width="1.8" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <div class="truncate">
+          <div class="flex items-center gap-1.5">
+            <span class="text-base sm:text-lg font-black tracking-tight text-slate-800 leading-none">Krikbuzz <span class="text-emeraldLive">Live</span></span>
+            <span class="w-1.5 h-1.5 rounded-full bg-crimsonLive live-dot shrink-0" title="Live demo feed"></span>
+          </div>
+          <p class="text-[11px] text-slate-500 leading-tight mt-0.5 hidden sm:block">Your match-day companion</p>
+        </div>
+      </button>
+
+      <!-- Desktop Quick Nav Pills -->
+      <nav aria-label="Primary navigation" class="hidden md:flex items-center gap-1 bg-slate-100 border border-slateline rounded-xl p-1">
+        <button data-nav="home" onclick="navigateView('home')" class="header-nav-btn px-4 py-2 rounded-lg text-sm font-bold transition bg-white text-emeraldLive shadow-sm">Matches &amp; News</button>
+        <button data-nav="match" onclick="openMatch(activeMatchId)" class="header-nav-btn px-4 py-2 rounded-lg text-sm font-bold transition text-slate-600 hover:text-slate-900 flex items-center gap-1.5">
+          <span class="w-1.5 h-1.5 rounded-full bg-crimsonLive live-dot"></span>
+          Live Centre
+        </button>
+      </nav>
+
+      <!-- Right Controls: Live Pill, AI Provider, Auth -->
+      <div class="flex items-center gap-1.5 sm:gap-2 shrink-0">
+        <!-- Global Live Status Pill -->
+        <button id="headerLivePill" onclick="openMatch('demo')" title="Jump to Live IND vs SL 2nd T20I"
+          class="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-bold border border-crimsonLive/30 bg-crimsonLive/5 text-crimsonLive hover:bg-crimsonLive/10 transition tabular-nums">
+          <span class="w-1.5 h-1.5 rounded-full bg-crimsonLive live-dot"></span>
+          <span id="headerLivePillText">IND vs SL • LIVE</span>
+        </button>
+
+        <!-- AI Provider Status Button -->
+        <div id="aiKeyHeaderBtn" role="status" aria-label="AI provider status"
+          class="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold border border-slateline bg-white text-slate-700 transition">
+          <span id="aiKeyHeaderDot" class="w-2 h-2 rounded-full bg-slate-500"></span>
+          <span id="aiKeyHeaderText" class="hidden sm:inline">AI Simulator</span>
+          <span class="sm:hidden">AI</span>
+        </div>
+
+        <!-- Auth Button -->
+        <button id="authHeaderBtn" onclick="openAuthModal()"
+          class="inline-flex items-center gap-1.5 px-3 sm:px-4 py-2 rounded-lg text-xs font-bold border border-slateline bg-white hover:bg-surfaceElevated text-slate-800 transition">
+          <span id="authHeaderText">Sign In</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- ==================== MAIN CONTENT ==================== -->
+  <main id="mainContent" class="app-shell w-full mx-auto px-4 sm:px-6 lg:px-8 pt-5 sm:pt-7 flex-1 flex flex-col gap-7">
+
+    <!-- ==================== VIEW 1: HOME (MATCHES DECK + TOP 10 AI NEWS) ==================== -->
+    <div id="view-home" class="flex flex-col gap-6">
+
+      <section id="homeIntroHero" class="intro-hero relative overflow-hidden rounded-2xl p-6 sm:p-9 lg:p-11" aria-labelledby="homeIntroTitle">
+        <div class="intro-copy relative z-10 max-w-2xl">
+          <div class="inline-flex items-center gap-2 rounded-full bg-white/75 border border-white/80 px-3 py-1 text-xs font-bold text-blue-800 shadow-sm">
+            <span class="live-dot inline-block w-2 h-2 rounded-full bg-crimsonLive"></span>
+            THE GAME, AS IT HAPPENS
+          </div>
+          <h1 id="homeIntroTitle" class="mt-4 text-3xl sm:text-4xl lg:text-5xl font-black tracking-tight leading-tight text-slate-900">
+            Every ball has<br class="hidden sm:block" /> a story.
+          </h1>
+          <p class="mt-3 max-w-xl text-sm sm:text-base leading-relaxed text-slate-700">
+            Follow the live score, relive every delivery, and share the match with fans who never miss a moment.
+          </p>
+          <div class="mt-6 flex flex-wrap items-center gap-3">
+            <button onclick="openMatch('demo')" class="inline-flex items-center gap-2 rounded-lg bg-blue-800 px-5 py-3 text-sm font-bold text-white shadow-md transition hover:bg-blue-900">
+              <span class="live-dot inline-block h-2 w-2 rounded-full bg-sky-200"></span>
+              Watch live match
+            </button>
+            <button onclick="jumpToNews()" class="rounded-lg border border-blue-900/20 bg-white/70 px-5 py-3 text-sm font-bold text-blue-900 transition hover:bg-white">
+              Read today's cricket briefing
+            </button>
+          </div>
+          <div class="mt-7 flex flex-wrap gap-x-6 gap-y-2 text-xs font-semibold text-slate-700">
+            <span>Live scorecards</span><span>Ball-by-ball feed</span><span>Fan predictions</span><span>Match Q&amp;A</span>
+          </div>
+        </div>
+        <div class="hero-art" aria-hidden="true">
+          <div class="hero-scorecard hero-scorecard-back"><span>FOLLOW EVERY DELIVERY</span><strong>Ball by ball</strong><small>Commentary, score and match context</small></div>
+          <div class="hero-cricket-ball"><span class="ball-seam"></span></div>
+          <div class="hero-scorecard hero-scorecard-front"><span>LIVE NOW</span><strong id="heroLiveScore">IND 30/0</strong><small id="heroLiveMeta">Live demo · 2.5 overs</small></div>
+          <span class="hero-orbit hero-orbit-one"></span><span class="hero-orbit hero-orbit-two"></span>
+        </div>
+      </section>
+
+      <!-- A. ALL MATCHES CARD SECTION -->
+      <section aria-label="Cricket Matches Schedule and Results" class="match-section flex flex-col gap-4">
+        <div class="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+          <div>
+            <p class="section-eyebrow">THE MATCH CENTRE</p>
+            <h2 class="mt-1 text-2xl sm:text-3xl font-black text-slate-900 tracking-tight flex items-center gap-3">
+              Matches to follow
+              <span id="liveMatchCount" class="px-2.5 py-1 rounded-full text-xs font-bold bg-crimsonLive/10 text-crimsonLive border border-crimsonLive/25 tabular-nums">1 live</span>
+            </h2>
+            <p class="text-sm text-slate-600 mt-1">Scores, fixtures and results — all in one place.</p>
+          </div>
+          <div class="flex items-center justify-between gap-3">
+            <div role="tablist" aria-label="Filter matches" class="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+              <button data-mfilter="all" onclick="setMatchFilter('all')" class="mfilter-btn px-3 py-2 rounded-full text-xs font-bold border transition shrink-0 bg-emeraldLive/10 border-emeraldLive/35 text-emeraldLive">All</button>
+              <button data-mfilter="live" onclick="setMatchFilter('live')" class="mfilter-btn px-3 py-2 rounded-full text-xs font-bold border transition shrink-0 bg-white border-slateline text-slate-600 hover:text-slate-900">Live</button>
+              <button data-mfilter="past" onclick="setMatchFilter('past')" class="mfilter-btn px-3 py-2 rounded-full text-xs font-bold border transition shrink-0 bg-white border-slateline text-slate-600 hover:text-slate-900">Past</button>
+              <button data-mfilter="upcoming" onclick="setMatchFilter('upcoming')" class="mfilter-btn px-3 py-2 rounded-full text-xs font-bold border transition shrink-0 bg-white border-slateline text-slate-600 hover:text-slate-900">Upcoming</button>
+            </div>
+            <div class="hidden sm:flex items-center gap-2">
+              <button type="button" onclick="scrollMatchRail(-1)" aria-label="Scroll matches left" class="rail-arrow">&larr;</button>
+              <button type="button" onclick="scrollMatchRail(1)" aria-label="Scroll matches right" class="rail-arrow">&rarr;</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="matchesCardGrid" class="match-rail flex gap-4 overflow-x-auto snap-x snap-mandatory pb-5 pt-1" aria-label="Browse match cards" aria-busy="true">
+          <div class="min-w-[280px] rounded-2xl border border-slateline bg-surface px-5 py-8 text-sm text-slate-400" role="status">Connecting to the live match centre…</div>
+        </div>
+      </section>
+
+      <!-- B. TOP 10 DAILY AI CRICKET NEWS SECTION -->
+      <section id="newsSection" aria-label="Top 10 Daily AI Cricket News" class="news-section flex flex-col gap-4 pt-7 border-t border-slateline">
+        <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div>
+            <div class="flex flex-wrap items-center gap-2">
+              <div><p class="section-eyebrow">AROUND THE GAME</p><h2 class="mt-1 text-2xl sm:text-3xl font-black text-slate-900 tracking-tight">The cricket briefing</h2></div>
+              <span id="newsSourceBadge" class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-cyanAI/15 text-cyanAI border border-cyanAI/30">Pre-seeded Dec 24</span>
+            </div>
+            <p class="text-sm text-slate-600 mt-1">Stories, talking points and moments from Indian and world cricket.</p>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2">
+            <!-- Date Switcher -->
+            <div class="inline-flex items-center gap-1.5 bg-surface border border-slateline rounded-xl px-2.5 py-1.5">
+              <svg class="w-3.5 h-3.5 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+              <select id="newsDateSelect" onchange="handleNewsDateChange(this.value)" aria-label="Select news edition date" class="bg-transparent text-xs font-semibold text-white focus:outline-none tabular-nums">
+                <option value="2026-12-24" class="bg-surface text-white">Thu, Dec 24, 2026 (Today)</option>
+                <option value="2026-12-23" class="bg-surface text-white">Wed, Dec 23, 2026 (Archive)</option>
+              </select>
+            </div>
+            <!-- Refresh Daily Top 10 (AI) Button -->
+            <button id="refreshNewsBtn" onclick="refreshDailyNewsAI()"
+              class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-gradient-to-r from-cyanAI to-emeraldLive text-obsidian text-xs font-black hover:opacity-95 transition shadow-lg">
+              <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 12a9 9 0 0 1-9 9m9-9a9 9 0 0 0-9-9m9 9H3m9 9a9 9 0 0 1-9-9m9 9c1.66 0 3-4.03 3-9s-1.34-9-3-9m0 18c-1.66 0-3-4.03-3-9s1.34-9 3-9"/></svg>
+              Refresh Daily Top 10 (AI)
+            </button>
+          </div>
+        </div>
+
+        <!-- Category Chips -->
+        <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+          <button data-ncat="All" onclick="setNewsCategory('All')" class="ncat-btn px-3 py-1 rounded-full text-xs font-bold border transition shrink-0 bg-cyanAI/15 border-cyanAI/40 text-cyanAI">All</button>
+          <button data-ncat="India" onclick="setNewsCategory('India')" class="ncat-btn px-3 py-1 rounded-full text-xs font-bold border transition shrink-0 bg-surface border-slateline text-slate-300 hover:text-white">India</button>
+          <button data-ncat="IPL 2027" onclick="setNewsCategory('IPL 2027')" class="ncat-btn px-3 py-1 rounded-full text-xs font-bold border transition shrink-0 bg-surface border-slateline text-slate-300 hover:text-white">IPL 2027</button>
+          <button data-ncat="Women" onclick="setNewsCategory('Women')" class="ncat-btn px-3 py-1 rounded-full text-xs font-bold border transition shrink-0 bg-surface border-slateline text-slate-300 hover:text-white">Women</button>
+          <button data-ncat="World Cricket" onclick="setNewsCategory('World Cricket')" class="ncat-btn px-3 py-1 rounded-full text-xs font-bold border transition shrink-0 bg-surface border-slateline text-slate-300 hover:text-white">World Cricket</button>
+        </div>
+
+        <!-- News Inline Status/Prompt -->
+        <div id="newsInlineNotice" class="hidden rounded-xl border border-goldHit/40 bg-goldHit/10 px-3.5 py-2.5 text-xs text-goldHit flex flex-wrap items-center justify-between gap-2"></div>
+
+        <!-- News Grid -->
+        <div id="newsGrid" class="grid grid-cols-1 md:grid-cols-2 gap-3"></div>
+      </section>
+    </div>
+
+    <!-- ==================== VIEW 2: MATCH CENTRE (LIVE & PAST) ==================== -->
+    <div id="view-match" class="hidden flex flex-col gap-3">
+      <!-- Top Breadcrumb Bar -->
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2 min-w-0">
+          <button onclick="navigateView('home')" class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-surface border border-slateline hover:bg-surfaceElevated text-xs font-bold text-slate-200 transition shrink-0">
+            &larr; All Matches
+          </button>
+          <div class="truncate">
+            <h2 id="mcTitle" class="text-sm sm:text-base font-black text-white truncate">IND vs SL — 2nd T20I</h2>
+            <p id="mcMeta" class="text-[11px] text-slate-400 truncate">Barabati Stadium, Cuttack</p>
+          </div>
+        </div>
+        <div class="flex items-center gap-2 shrink-0">
+          <span id="mcCountdownPill" class="hidden items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-surface border border-slateline text-slate-300 tabular-nums">
+            <span class="w-1.5 h-1.5 rounded-full bg-emeraldLive live-dot"></span>
+            <span id="mcCountdownText">Next ball in ~6s</span>
+          </span>
+          <span id="mcStatusBadge" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold border border-crimsonLive/40 bg-crimsonLive/15 text-crimsonLive tabular-nums">
+            <span class="w-1.5 h-1.5 rounded-full bg-crimsonLive live-dot"></span>
+            LIVE · DEMO
+          </span>
+        </div>
+      </div>
+
+      <!-- Sticky Broadcast Scoreboard Hero -->
+      <section id="mcScoreboardHero" aria-label="Broadcast Scoreboard" class="rounded-2xl bg-surface border border-slateline p-4 shadow-xl relative overflow-hidden">
+        <div class="absolute inset-x-0 top-0 h-1 bg-gradient-to-r from-emeraldLive via-cyanAI to-goldHit"></div>
+        <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div class="flex-1 min-w-0">
+            <div class="flex items-center gap-3 flex-wrap" aria-live="polite">
+              <div id="mcBattingBadge" class="shrink-0"></div>
+              <div class="flex items-baseline gap-2.5 flex-wrap">
+                <span id="mcBattingShort" class="text-lg font-black text-white">IND</span>
+                <span id="mcScoreMain" class="text-3xl sm:text-4xl font-black text-white tabular-nums tracking-tight" aria-live="polite" aria-atomic="true">0/0</span>
+                <span id="mcOversMain" class="text-base sm:text-lg font-semibold text-slate-300 tabular-nums">(0.0)</span>
+              </div>
+              <div class="flex items-center gap-2 text-xs text-slate-400 tabular-nums">
+                <span>CRR <strong id="mcCRR" class="text-emeraldLive">0.00</strong></span>
+                <span id="mcRRRWrap" class="hidden">• RRR <strong id="mcRRR" class="text-goldHit">0.00</strong></span>
+              </div>
+            </div>
+            <p id="mcContextLine" class="text-xs text-slate-300 mt-1.5 font-medium"></p>
+
+            <!-- Last 6 Balls Chips -->
+            <div id="mcLastBallsWrap" class="flex items-center gap-1.5 mt-3 flex-wrap">
+              <span class="text-[10px] font-bold uppercase tracking-wider text-slate-500 mr-1">Last Balls</span>
+              <div id="mcLastBalls" class="flex items-center gap-1.5 flex-wrap"></div>
+            </div>
+          </div>
+
+          <!-- Current batters and bowling figures -->
+          <div id="mcHeroRight" class="flex flex-col sm:flex-row lg:flex-col gap-2 shrink-0 lg:w-72">
+            <div id="mcMiniStats" class="grid grid-cols-2 lg:grid-cols-1 gap-2"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Match Centre Sub-Tabs -->
+      <div role="tablist" aria-label="Match centre tabs" class="flex items-center gap-1 bg-surface border border-slateline rounded-xl p-1 overflow-x-auto no-scrollbar">
+        <button role="tab" data-mctab="feed" onclick="switchMcTab('feed')" class="mctab-btn flex-1 min-w-[90px] py-2 px-2.5 rounded-lg text-xs font-bold transition bg-obsidian text-emeraldLive border border-slateline">Live Feed</button>
+        <button role="tab" data-mctab="scorecard" onclick="switchMcTab('scorecard')" class="mctab-btn flex-1 min-w-[90px] py-2 px-2.5 rounded-lg text-xs font-bold transition text-slate-400 hover:text-white border border-transparent">Scorecard</button>
+        <button role="tab" data-mctab="predictions" onclick="switchMcTab('predictions')" class="mctab-btn flex-1 min-w-[90px] py-2 px-2.5 rounded-lg text-xs font-bold transition text-slate-400 hover:text-white border border-transparent">Predict</button>
+        <button role="tab" data-mctab="chat" onclick="switchMcTab('chat')" class="mctab-btn flex-1 min-w-[90px] py-2 px-2.5 rounded-lg text-xs font-bold transition text-slate-400 hover:text-white border border-transparent">Fan Chat</button>
+        <button role="tab" data-mctab="ask" onclick="switchMcTab('ask')" class="mctab-btn flex-1 min-w-[90px] py-2 px-2.5 rounded-lg text-xs font-bold transition text-slate-400 hover:text-white border border-transparent">Ask AI</button>
+      </div>
+
+      <!-- SUB-TAB 1: LIVE FEED -->
+      <section id="mctab-feed" class="mc-panel flex flex-col gap-3">
+        <div class="flex flex-wrap items-center justify-between gap-2 px-1">
+          <div class="flex items-center gap-2">
+            <h3 class="text-xs font-extrabold uppercase tracking-wider text-slate-300">Ball-by-Ball Commentary</h3>
+            <span id="mcFeedCount" class="text-[11px] text-slate-500 tabular-nums">0 balls</span>
+          </div>
+          <button id="mcPushToggleBtn" onclick="toggleWicketPush()" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold border border-slateline bg-surface hover:bg-surfaceElevated text-slate-300 transition">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+            <span id="mcPushLabel">Wicket Alerts Off</span>
+          </button>
+        </div>
+        <div id="mcFeedList" class="flex flex-col gap-2" aria-live="polite"></div>
+      </section>
+
+      <!-- SUB-TAB 2: SCORECARD (Over-by-Over Sync for Live / Full Stored for Past) -->
+      <section id="mctab-scorecard" class="mc-panel hidden flex flex-col gap-3">
+        <!-- Over-by-over sync banner (live matches) -->
+        <div id="scSyncBanner" class="hidden rounded-xl border border-cyanAI/40 bg-cyanAI/10 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+          <div class="text-xs text-cyanAI font-semibold tabular-nums">
+            <span id="scSyncText">Scorecard updates over-by-over · Synced through Over 2.0 (Live ball feed is at Over 2.3)</span>
+          </div>
+        </div>
+
+        <!-- AI 3-Highlight Summary -->
+        <div id="scSummaryBox" class="hidden"></div>
+
+        <!-- Full Scorecard Tables -->
+        <div class="rounded-2xl bg-surface border border-slateline overflow-hidden">
+          <div class="px-4 py-3 border-b border-slateline bg-obsidian/50 flex items-center justify-between gap-2 flex-wrap">
+            <h3 class="text-sm font-black text-white">Full Scorecard</h3>
+            <div id="scInningsTabs" class="flex items-center gap-1 bg-obsidian p-0.5 rounded-lg border border-slateline"></div>
+          </div>
+          <div id="scTablesContainer" class="p-4 space-y-5 overflow-x-auto"></div>
+        </div>
+      </section>
+
+      <!-- SUB-TAB 3: PREDICTIONS & LEADERBOARD -->
+      <section id="mctab-predictions" class="mc-panel hidden grid grid-cols-1 md:grid-cols-12 gap-3">
+        <div class="md:col-span-7 rounded-2xl bg-surface border border-slateline p-4 flex flex-col gap-3">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <h3 class="text-sm font-black text-white">Predict Next Over Runs</h3>
+              <p id="predTargetLabel" class="text-xs text-slate-400 mt-0.5 tabular-nums">Target: Over --</p>
+            </div>
+            <span id="predStatusBadge" class="px-2.5 py-1 rounded-full text-[10px] font-black uppercase bg-emeraldLive/15 text-emeraldLive border border-emeraldLive/40">OPEN</span>
+          </div>
+          <p class="text-[11px] text-slate-400">Pick the run bucket for the upcoming over. Exact: <strong class="text-goldHit">+10 pts</strong> · Adjacent: <strong class="text-cyanAI">+3 pts</strong>. Locked once over begins.</p>
+          <div class="grid grid-cols-3 gap-2.5">
+            <button data-bucket="0-5" onclick="submitPrediction('0-5')" class="pred-btn py-4 px-2 rounded-xl border border-slateline bg-obsidian hover:border-goldHit hover:bg-goldHit/10 transition flex flex-col items-center gap-1 disabled:opacity-45 disabled:cursor-not-allowed">
+              <span class="text-lg font-black text-white tabular-nums">0-5</span>
+              <span class="text-[10px] text-slate-400">Tight Over</span>
+            </button>
+            <button data-bucket="6-10" onclick="submitPrediction('6-10')" class="pred-btn py-4 px-2 rounded-xl border border-slateline bg-obsidian hover:border-goldHit hover:bg-goldHit/10 transition flex flex-col items-center gap-1 disabled:opacity-45 disabled:cursor-not-allowed">
+              <span class="text-lg font-black text-white tabular-nums">6-10</span>
+              <span class="text-[10px] text-slate-400">Balanced</span>
+            </button>
+            <button data-bucket="11+" onclick="submitPrediction('11+')" class="pred-btn py-4 px-2 rounded-xl border border-slateline bg-obsidian hover:border-goldHit hover:bg-goldHit/10 transition flex flex-col items-center gap-1 disabled:opacity-45 disabled:cursor-not-allowed">
+              <span class="text-lg font-black text-white tabular-nums">11+</span>
+              <span class="text-[10px] text-slate-400">Big Over</span>
+            </button>
+          </div>
+          <div id="predFeedback" class="hidden rounded-lg px-3 py-2 text-xs font-semibold"></div>
+          <div class="border-t border-slateline pt-3">
+            <h4 class="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">Your Predictions</h4>
+            <div id="predHistory" class="space-y-1.5 text-xs"></div>
+          </div>
+        </div>
+
+        <div class="md:col-span-5 rounded-2xl bg-surface border border-slateline p-4 flex flex-col gap-3">
+          <div class="flex items-center justify-between">
+            <h3 class="text-sm font-black text-white">Live Leaderboard</h3>
+            <span class="text-[10px] font-bold uppercase tracking-wider text-goldHit">Season 2026</span>
+          </div>
+          <div id="leaderboardList" class="space-y-2 text-xs tabular-nums"></div>
+        </div>
+      </section>
+
+      <!-- SUB-TAB 4: FAN CHAT -->
+      <section id="mctab-chat" class="mc-panel hidden">
+        <div class="rounded-2xl bg-surface border border-slateline overflow-hidden flex flex-col h-[500px] max-h-[68vh]">
+          <div class="px-4 py-3 border-b border-slateline bg-obsidian/50 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 class="text-sm font-black text-white flex items-center gap-2">
+                Fan Chat
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-cyanAI/15 text-cyanAI border border-cyanAI/30">AI Moderated</span>
+              </h3>
+              <p class="text-[11px] text-slate-400">Join the conversation and keep it friendly for every fan.</p>
+            </div>
+            <div class="flex items-center gap-2 text-[11px] tabular-nums">
+              <span class="text-slate-400">Quota:</span>
+              <span id="chatQuotaBadge" class="px-2 py-0.5 rounded-md font-bold bg-emeraldLive/15 text-emeraldLive border border-emeraldLive/30">0 / 5 in 10s</span>
+            </div>
+          </div>
+          <div id="chatMessagesBox" class="flex-1 overflow-y-auto p-3 space-y-2"></div>
+          <div id="chatErrorAlert" class="hidden mx-3 mb-2 rounded-lg border border-crimsonLive/50 bg-crimsonLive/15 px-3 py-2 text-xs text-crimsonLive font-semibold"></div>
+          <form onsubmit="handleChatSend(event)" class="p-3 border-t border-slateline bg-obsidian/60 flex items-center gap-2">
+            <input id="chatInput" type="text" maxlength="240" placeholder="Share your take on the match..."
+              class="flex-1 bg-surface border border-slateline rounded-xl px-3 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-cyanAI" />
+            <button type="submit" class="px-4 py-2.5 rounded-xl bg-emeraldLive hover:bg-emerald-400 text-obsidian text-xs font-black transition shrink-0">Send</button>
+          </form>
+        </div>
+      </section>
+
+      <!-- SUB-TAB 5: ASK THE MATCH (+ VOICE) -->
+      <section id="mctab-ask" class="mc-panel hidden">
+        <div class="rounded-2xl bg-surface border border-slateline p-4 flex flex-col gap-3">
+          <div class="flex items-start justify-between gap-2">
+            <div>
+              <h3 class="text-sm font-black text-white flex items-center gap-2">
+                Ask the Match
+                <span id="askEnginePill" class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-cyanAI/15 text-cyanAI border border-cyanAI/30">Grounded Engine</span>
+              </h3>
+              <p class="text-xs text-slate-400 mt-0.5">Answers strictly from recorded match JSON — never invents stats.</p>
+            </div>
+            <button id="voiceAskBtn" onclick="startVoiceAsk()" aria-label="Voice Ask the Match" title="Speak your question"
+              class="p-2.5 rounded-xl border border-cyanAI/40 bg-cyanAI/10 hover:bg-cyanAI/20 text-cyanAI transition shrink-0">
+              <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+            </button>
+          </div>
+          <div id="askQuickChips" class="flex flex-wrap gap-1.5">
+            <button onclick="quickAsk('Who is the top scorer?')" class="px-2.5 py-1 rounded-full text-[11px] font-medium bg-obsidian border border-slateline hover:border-cyanAI text-slate-200 transition">Who is the top scorer?</button>
+            <button onclick="quickAsk('Best bowling figures?')" class="px-2.5 py-1 rounded-full text-[11px] font-medium bg-obsidian border border-slateline hover:border-cyanAI text-slate-200 transition">Best bowling figures?</button>
+            <button onclick="quickAsk('Current run rate and score?')" class="px-2.5 py-1 rounded-full text-[11px] font-medium bg-obsidian border border-slateline hover:border-cyanAI text-slate-200 transition">Run rate &amp; score?</button>
+            <button onclick="quickAsk('Who won the match?')" class="px-2.5 py-1 rounded-full text-[11px] font-medium bg-obsidian border border-slateline hover:border-cyanAI text-slate-200 transition">Result / status?</button>
+          </div>
+          <div id="askTranscript" class="space-y-3 min-h-[220px] max-h-[380px] overflow-y-auto p-3 rounded-xl bg-obsidian border border-slateline">
+            <div class="text-xs text-slate-300"><span class="text-cyanAI font-bold">AI:</span> Ask about the score, players, overs, or match result.</div>
+          </div>
+          <form onsubmit="handleAskSubmit(event)" class="flex items-center gap-2">
+            <input id="askInput" type="text" placeholder="Ask about batters, bowlers, overs, or result..."
+              class="flex-1 bg-obsidian border border-slateline rounded-xl px-3 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-cyanAI" />
+            <button type="submit" class="px-4 py-2.5 rounded-xl bg-cyanAI hover:bg-cyan-400 text-obsidian text-xs font-black transition shrink-0">Ask</button>
+          </form>
+        </div>
+      </section>
+    </div>
+
+  </main>
+
+  <!-- ==================== MOBILE STICKY BOTTOM NAV ==================== -->
+  <nav aria-label="Mobile navigation" class="md:hidden fixed bottom-0 inset-x-0 z-40 bg-obsidian/95 backdrop-blur-md border-t border-slateline">
+    <div class="grid grid-cols-5 h-16">
+      <button data-mob="home" onclick="navigateView('home')" class="mob-btn flex flex-col items-center justify-center gap-0.5 text-emeraldLive">
+        <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+        <span class="text-[10px] font-bold">Matches</span>
+      </button>
+      <button data-mob="live" onclick="openMatch(activeMatchId)" class="mob-btn flex flex-col items-center justify-center gap-0.5 text-slate-400">
+        <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+        <span class="text-[10px] font-bold">Live</span>
+      </button>
+      <button data-mob="news" onclick="jumpToNews()" class="mob-btn flex flex-col items-center justify-center gap-0.5 text-slate-400">
+        <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 22h16a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2H8a2 2 0 0 0-2 2v16a2 2 0 0 1-2 2zm0 0a2 2 0 0 1-2-2v-9c0-1.1.9-2 2-2h2"/></svg>
+        <span class="text-[10px] font-bold">News</span>
+      </button>
+      <button data-mob="chat" onclick="openMatch(activeMatchId); switchMcTab('chat')" class="mob-btn flex flex-col items-center justify-center gap-0.5 text-slate-400">
+        <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        <span class="text-[10px] font-bold">Chat</span>
+      </button>
+      <button data-mob="more" onclick="openMoreSheet()" class="mob-btn flex flex-col items-center justify-center gap-0.5 text-slate-400">
+        <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>
+        <span class="text-[10px] font-bold">More</span>
+      </button>
+    </div>
+  </nav>
+
+  <!-- ==================== MODAL: AUTH ==================== -->
+  <div id="authModal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="authModalTitle">
+    <div class="w-full max-w-sm rounded-2xl bg-surface border border-slateline p-5 shadow-2xl pop-in relative">
+      <button onclick="closeAuthModal()" aria-label="Close Auth Modal" class="absolute top-3 right-3 text-slate-400 hover:text-white p-1.5">&times;</button>
+      <h2 id="authModalTitle" class="text-base font-black text-white">Krikbuzz Live Account</h2>
+      <p class="text-xs text-slate-400 mt-0.5">Sign in to make predictions and join the fan chat.</p>
+
+      <div id="authLoggedInView" class="hidden mt-4 space-y-3">
+        <div class="p-3 rounded-xl bg-obsidian border border-slateline flex items-center justify-between gap-2">
+          <div class="min-w-0">
+            <p id="authProfileName" class="text-sm font-bold text-white truncate"></p>
+            <p id="authProfileEmail" class="text-xs text-slate-400 truncate"></p>
+          </div>
+          <span id="authProfileRole" class="px-2 py-0.5 rounded-full text-[10px] font-black uppercase"></span>
+        </div>
+        <button onclick="logoutUser()" class="w-full py-2.5 rounded-xl bg-crimsonLive/15 border border-crimsonLive/40 text-crimsonLive text-xs font-bold hover:bg-crimsonLive/25">Log Out</button>
+      </div>
+
+      <div id="authFormsView" class="mt-4 space-y-3">
+        <div class="flex border-b border-slateline text-xs font-bold">
+          <button id="authTabLogin" onclick="setAuthMode('login')" class="flex-1 pb-2 border-b-2 border-emeraldLive text-white">Log In</button>
+          <button id="authTabSignup" onclick="setAuthMode('signup')" class="flex-1 pb-2 border-b-2 border-transparent text-slate-400">Sign Up</button>
+        </div>
+        <form onsubmit="handleAuthSubmit(event)" class="space-y-2.5">
+          <input id="authNameInput" type="text" placeholder="Full Name" class="hidden w-full bg-obsidian border border-slateline rounded-xl px-3 py-2 text-xs text-white" />
+          <input id="authEmailInput" type="email" required placeholder="Email address" class="w-full bg-obsidian border border-slateline rounded-xl px-3 py-2 text-xs text-white" />
+          <input id="authPassInput" type="password" required placeholder="Password" class="w-full bg-obsidian border border-slateline rounded-xl px-3 py-2 text-xs text-white" />
+          <div id="authErrMsg" class="hidden text-xs text-crimsonLive font-semibold"></div>
+          <button type="submit" id="authSubmitBtn" class="w-full py-2.5 rounded-xl bg-emeraldLive hover:bg-emerald-400 text-obsidian text-xs font-black">Log In</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: MATCH PREVIEW (UPCOMING) ==================== -->
+  <div id="previewModal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="previewTitle">
+    <div class="w-full max-w-md rounded-2xl bg-surface border border-slateline p-5 shadow-2xl pop-in relative">
+      <button onclick="closePreviewModal()" aria-label="Close Preview Modal" class="absolute top-3 right-3 text-slate-400 hover:text-white p-1.5">&times;</button>
+      <div id="previewBody"></div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: NEWS AI BRIEF ==================== -->
+  <div id="newsModal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="newsModalTitle">
+    <div class="w-full max-w-lg rounded-2xl bg-surface border border-slateline p-5 shadow-2xl pop-in relative">
+      <button onclick="closeNewsModal()" aria-label="Close News Modal" class="absolute top-3 right-3 text-slate-400 hover:text-white p-1.5">&times;</button>
+      <div id="newsModalBody"></div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: MOBILE MORE MENU ==================== -->
+  <div id="moreSheet" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end justify-center p-3" role="dialog" aria-modal="true">
+    <div class="w-full max-w-md rounded-2xl bg-surface border border-slateline p-4 space-y-2 pop-in">
+      <div class="flex items-center justify-between mb-1">
+        <span class="text-sm font-black text-white">More Actions</span>
+        <button onclick="closeMoreSheet()" class="text-slate-400 hover:text-white px-2">&times;</button>
+      </div>
+      <button onclick="closeMoreSheet(); openMatch(activeMatchId); switchMcTab('scorecard')" class="w-full text-left px-3 py-2.5 rounded-xl bg-obsidian border border-slateline text-xs font-bold text-white">Full Scorecard</button>
+      <button onclick="closeMoreSheet(); openMatch(activeMatchId); switchMcTab('predictions')" class="w-full text-left px-3 py-2.5 rounded-xl bg-obsidian border border-slateline text-xs font-bold text-white">Predictions &amp; Leaderboard</button>
+      <button onclick="closeMoreSheet(); openMatch(activeMatchId); switchMcTab('ask')" class="w-full text-left px-3 py-2.5 rounded-xl bg-obsidian border border-slateline text-xs font-bold text-cyanAI">Ask the Match (AI + Voice)</button>
+      <button onclick="closeMoreSheet(); openAuthModal()" class="w-full text-left px-3 py-2.5 rounded-xl bg-obsidian border border-slateline text-xs font-bold text-slate-200">Account &amp; Sign In</button>
+    </div>
+  </div>
+
+  <!-- ==================== APPLICATION SCRIPT ==================== -->
+  <script src="./app.js"></script>
+
+</body>
+</html>
