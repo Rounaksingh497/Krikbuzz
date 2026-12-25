@@ -6,8 +6,10 @@ Node.js/Express backend with MongoDB persistence for users, the live `demo` matc
 
 1. Use Node.js 20.19 or newer and start MongoDB.
 2. Copy `.env.example` to `.env`; configure `MONGODB_URI` and a random `JWT_SECRET` of at least 32 characters. Add comma-separated administrator email addresses to `ADMIN_EMAILS` if needed.
-3. Optionally set `AI_PROVIDER`, `AI_MODEL`, and `AI_API_KEY` for hosted moderation, match answers, and commentary. Supported providers are Gemini, Groq, and OpenRouter. Never put provider credentials in frontend code or browser storage.
+3. Optionally set `AI_PROVIDER`, `AI_MODEL`, and `AI_API_KEY` for hosted chat moderation, match answers, and commentary. Supported providers are Gemini, Groq, and OpenRouter. `AI_CHAT_MODERATION_FALLBACK=local` uses built-in local checks for every chat message without calling the AI provider; this is less thorough than AI moderation. The default is `strict`. Never put provider credentials in frontend code or browser storage.
 4. Run `npm install`, then `npm start` and open `http://localhost:3000`.
+
+The daily cricket briefing uses Gemini Google Search grounding when available, with live RSS headlines from ESPNcricinfo, BBC Sport, and The Guardian as a fallback. `GET /api/news?date=YYYY-MM-DD` returns current-date headlines and publisher links using India time. Briefings refresh successfully no more often than once every 8 hours; failed attempts retry after a 5-minute backoff. Each browser caches the dated edition; a new date gets a fresh edition.
 
 The demo match is seeded once, then its persisted simulator emits a ball every 5 seconds. Score and feed changes are applied incrementally in the browser rather than rebuilding the page. `GET /api/health` returns `{ "status": "ok" }`; API data routes return an explicit 503 while MongoDB is unavailable. WebSocket clients connect to `/ws?matchId=demo&since=<seq>`; historical balls are replayed in sequence before queued live events.
 
@@ -17,6 +19,7 @@ The demo match is seeded once, then its persisted simulator emits a ball every 5
 - `GET /api/matches` and `GET /api/matches/:id/balls?since=<seq>`
 - Authenticated `POST` / `GET /api/matches/:id/predictions`
 - `GET /api/leaderboard`
+- `GET /api/news?date=YYYY-MM-DD` (live publisher RSS fallback, date interpreted in India time)
 - `GET` / authenticated `POST /api/matches/:id/chat`
 - `POST /api/matches/:id/ask` (answers only from saved match data)
 - Admin-only `POST /api/matches/:id/simulate` with optional `{ "forceOutcome": "4" }`

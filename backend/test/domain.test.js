@@ -136,6 +136,18 @@ test('configured moderation fails closed on provider errors and malformed output
   assert.deepEqual(moderationDecision(false, { status: 502 }), { allowed: true });
 });
 
+test('local moderation fallback handles provider outages but not AI rejections', () => {
+  assert.deepEqual(moderationDecision(true, { status: 502 }, 'local'), {
+    allowed: true,
+    mode: 'local-fallback'
+  });
+  assert.deepEqual(moderationDecision(true, { status: 504 }, 'local'), {
+    allowed: true,
+    mode: 'local-fallback'
+  });
+  assert.equal(moderationDecision(true, { status: 200, text: '{"allowed":false}' }, 'local').status, 422);
+});
+
 test('model answers must use numbers and names grounded in complete stored facts', () => {
   const balls = seedDemoBalls();
   const facts = { match: presentMatch(DEMO_MATCH, balls), balls };

@@ -37,6 +37,13 @@ const providers = {
     endpoint: () => 'https://openrouter.ai/api/v1/chat/completions'
   }
 };
+const cricketNewsFeeds = [
+  { name: 'ESPNcricinfo', url: 'https://www.espncricinfo.com/rss/content/story/feeds/0.xml' },
+  { name: 'BBC Sport', url: 'https://feeds.bbci.co.uk/sport/cricket/rss.xml' },
+  { name: 'The Guardian', url: 'https://www.theguardian.com/sport/cricket/rss' }
+];
+const cricketNewsCache = new Map();
+const CRICKET_NEWS_CACHE_MS = 5 * 60 * 1000;
 const chatWindows = new Map();
 const matchLocks = new Map();
 const socketsByMatch = new Map();
@@ -88,6 +95,151 @@ function extractProviderText(providerName, payload) {
   return payload?.choices?.[0]?.message?.content?.trim() || '';
 }
 
+function extractGroundingSources(payload) {
+  const chunks = payload?.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+  const seen = new Set();
+  return chunks.flatMap((chunk) => {
+    const source = chunk?.web;
+    if (typeof source?.uri !== 'string' || !source.uri.startsWith('https://') || seen.has(source.uri)) return [];
+    seen.add(source.uri);
+    return [{ title: typeof source.title === 'string' ? source.title : '', uri: source.uri }];
+  });
+}
+
+function decodeXml(value) {
+  return value
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(Number(code)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, code) => String.fromCodePoint(parseInt(code, 16)))
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+function xmlText(item, tagName) {
+  const match = item.match(new RegExp(`<${tagName}\\b[^>]*>([\\s\\S]*?)<\\/${tagName}\\s*>`, 'i'));
+  if (!match) return '';
+  return decodeXml(match[1]).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function indiaDate(date) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).formatToParts(date);
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
+function formatIndiaTime(date) {
+  return new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    hour: 'numeric',
+    minute: '2-digit'
+  }).format(date);
+}
+
+function parseCricketNewsFeed(xml, feed, targetDate) {
+  const items = [];
+  const seen = new Set();
+  for (const match of xml.matchAll(/<item\b[^>]*>([\s\S]*?)<\/item\s*>/gi)) {
+    const entry = match[1];
+    const title = xmlText(entry, 'title');
+    const description = xmlText(entry, 'description');
+    const link = xmlText(entry, 'link');
+    const published = new Date(xmlText(entry, 'pubDate'));
+    if (!title || !Number.isFinite(published.getTime()) || indiaDate(published) !== targetDate) continue;
+    let sourceUrl;
+    try {
+      sourceUrl = new URL(link);
+      if (sourceUrl.protocol !== 'https:') continue;
+    } catch {
+      continue;
+    }
+    const dedupeKey = title.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    items.push({
+      title: title.slice(0, 220),
+      summary: (description || title).slice(0, 700),
+      publishedAt: `${formatIndiaTime(published)} IST`,
+      publishedAtTimestamp: published.getTime(),
+      sourceName: feed.name,
+      sourceUrl: sourceUrl.toString()
+    });
+  }
+  return items;
+}
+
+async function fetchCricketNews(targetDate) {
+  const cached = cricketNewsCache.get(targetDate);
+  if (cached && cached.expiresAt > Date.now()) return cached.news;
+
+  const responses = await Promise.allSettled(cricketNewsFeeds.map(async (feed) => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 8000);
+    try {
+      const response = await fetch(feed.url, {
+        headers: { Accept: 'application/rss+xml, application/xml, text/xml' },
+        signal: controller.signal
+      });
+      if (!response.ok) throw new Error(`${feed.name} feed returned HTTP ${response.status}.`);
+      const xml = await response.text();
+      if (xml.length > 2_000_000) throw new Error(`${feed.name} feed exceeded the size limit.`);
+      return { feed, items: parseCricketNewsFeed(xml, feed, targetDate) };
+    } finally {
+      clearTimeout(timeout);
+    }
+  }));
+
+  const availableFeeds = [];
+  const items = [];
+  for (const response of responses) {
+    if (response.status !== 'fulfilled') {
+      console.warn('Cricket news feed unavailable:', response.reason.message);
+      continue;
+    }
+    availableFeeds.push(response.value.feed);
+    items.push(...response.value.items);
+  }
+  const uniqueItems = [...new Map(items.map((item) => [
+    item.title.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim(),
+    item
+  ])).values()]
+    .sort((a, b) => b.publishedAtTimestamp - a.publishedAtTimestamp)
+    .slice(0, 20)
+    .map(({ publishedAtTimestamp, ...item }, index) => {
+      const category = /women|women's|wpl/i.test(item.title)
+        ? 'Women'
+        : /\bipl\b/i.test(item.title)
+          ? 'IPL 2027'
+          : /india|indian|mumbai|chennai|delhi/i.test(item.title)
+            ? 'India'
+            : 'World Cricket';
+      return { rank: index + 1, category, readTime: '2 min', ...item, bullets: [] };
+    });
+  if (!availableFeeds.length) {
+    const error = new Error('All cricket news feeds are unavailable.');
+    error.status = 503;
+    throw error;
+  }
+  const news = {
+    items: uniqueItems,
+    sources: availableFeeds.map((feed) => ({ title: feed.name, uri: feed.url }))
+  };
+  for (const [date, entry] of cricketNewsCache) {
+    if (entry.expiresAt <= Date.now()) cricketNewsCache.delete(date);
+  }
+  if (cricketNewsCache.size >= 10) cricketNewsCache.delete(cricketNewsCache.keys().next().value);
+  cricketNewsCache.set(targetDate, { news, expiresAt: Date.now() + CRICKET_NEWS_CACHE_MS });
+  return news;
+}
+
 async function generateWithProvider(config, { prompt, system, jsonMode, useSearchGrounding }) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 25_000);
@@ -118,9 +270,13 @@ async function generateWithProvider(config, { prompt, system, jsonMode, useSearc
       });
     }
     if (!response.ok) return { status: 502, error: `${config.providerName} request failed (HTTP ${response.status}).` };
-    const text = extractProviderText(config.providerName, await response.json());
+    const payload = await response.json();
+    const text = extractProviderText(config.providerName, payload);
     if (!text) return { status: 502, error: `${config.providerName} returned an empty response.` };
-    return { status: 200, text, provider: config.providerName, model: config.model };
+    const sources = config.providerName === 'gemini' && useSearchGrounding
+      ? extractGroundingSources(payload)
+      : [];
+    return { status: 200, text, provider: config.providerName, model: config.model, sources };
   } catch (error) {
     if (error.name === 'AbortError') return { status: 504, error: 'AI provider request timed out.' };
     console.error('AI provider request failed:', error.message);
@@ -232,6 +388,15 @@ app.get('/api/ai/status', (req, res) => {
     error: invalidProvider ? 'Unsupported AI_PROVIDER. Choose gemini, groq, or openrouter.' : null
   });
 });
+
+app.get('/api/news', asyncRoute(async (req, res) => {
+  const targetDate = typeof req.query.date === 'string' ? req.query.date : indiaDate(new Date());
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(targetDate) || !Number.isFinite(Date.parse(`${targetDate}T12:00:00Z`))) {
+    return res.status(400).json({ error: 'date must use YYYY-MM-DD format.' });
+  }
+  const news = await fetchCricketNews(targetDate);
+  return res.json({ ...news, date: targetDate, updatedAt: Date.now() });
+}));
 
 app.post('/api/ai/generate', aiRateLimit, asyncRoute(async (req, res) => {
   const { prompt, system = '', jsonMode = false, useSearchGrounding = false } = req.body || {};
@@ -395,14 +560,21 @@ function hasUnsafeContent(text) {
 async function moderateChat(text) {
   if (hasUnsafeContent(text)) return { allowed: false, reason: 'Message violates chat safety rules.' };
   const config = getAiConfig();
-  if (!config.configured) return { allowed: true };
+  const fallbackMode = (process.env.AI_CHAT_MODERATION_FALLBACK || 'strict').trim().toLowerCase();
+  if (fallbackMode === 'local') return { allowed: true, mode: 'local' };
+  if (!config.configured) return { allowed: true, mode: 'local' };
   const result = await generateWithProvider(config, {
     prompt: JSON.stringify({ message: text }),
     system: 'Moderate the user message for targeted harassment, threats, hate, sexual exploitation, or self-harm encouragement. Return only JSON: {"allowed":true} or {"allowed":false,"reason":"short reason"}. Ordinary sports banter is allowed.',
     jsonMode: true,
     useSearchGrounding: false
   });
-  return moderationDecision(true, result);
+  const decision = moderationDecision(true, result, fallbackMode);
+  if (decision.mode === 'local-fallback') {
+    console.warn('AI chat moderation unavailable; using configured local moderation fallback.');
+    return decision;
+  }
+  return decision.allowed ? { ...decision, mode: 'ai' } : decision;
 }
 
 app.post('/api/matches/:id/chat', databaseReady, requireAuth, asyncRoute(async (req, res) => {
@@ -428,7 +600,7 @@ app.post('/api/matches/:id/chat', databaseReady, requireAuth, asyncRoute(async (
   });
   const message = publicMessage(created);
   broadcast(req.params.id, { type: 'chat', message });
-  return res.status(201).json({ message });
+  return res.status(201).json({ message, moderationMode: moderation.mode });
 }));
 
 app.post('/api/matches/:id/ask', databaseReady, asyncRoute(async (req, res) => {
@@ -789,8 +961,12 @@ if (require.main === module) startServer();
 module.exports = {
   app,
   broadcast,
+  extractGroundingSources,
+  fetchCricketNews,
   getAiConfig,
   generateWithProvider,
+  moderateChat,
+  parseCricketNewsFeed,
   setupWebSocket,
   simulateMatch,
   startServer

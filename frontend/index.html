@@ -171,14 +171,14 @@
       </section>
 
       <!-- B. TOP 10 DAILY AI CRICKET NEWS SECTION -->
-      <section id="newsSection" aria-label="Top 10 Daily AI Cricket News" class="news-section flex flex-col gap-4 pt-7 border-t border-slateline">
+      <section id="newsSection" aria-label="Live Cricket News" class="news-section flex flex-col gap-4 pt-7 border-t border-slateline">
         <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div>
             <div class="flex flex-wrap items-center gap-2">
               <div><p class="section-eyebrow">AROUND THE GAME</p><h2 class="mt-1 text-2xl sm:text-3xl font-black text-slate-900 tracking-tight">The cricket briefing</h2></div>
               <span id="newsSourceBadge" class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-cyanAI/15 text-cyanAI border border-cyanAI/30">Pre-seeded Dec 24</span>
             </div>
-            <p class="text-sm text-slate-600 mt-1">Stories, talking points and moments from Indian and world cricket.</p>
+            <p class="text-sm text-slate-600 mt-1">Current cricket headlines from live publisher feeds, with AI briefing when available. Updated every 8 hours.</p>
           </div>
 
           <div class="flex flex-wrap items-center gap-2">
@@ -186,15 +186,13 @@
             <div class="inline-flex items-center gap-1.5 bg-surface border border-slateline rounded-xl px-2.5 py-1.5">
               <svg class="w-3.5 h-3.5 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
               <select id="newsDateSelect" onchange="handleNewsDateChange(this.value)" aria-label="Select news edition date" class="bg-transparent text-xs font-semibold text-white focus:outline-none tabular-nums">
-                <option value="2026-12-24" class="bg-surface text-white">Thu, Dec 24, 2026 (Today)</option>
-                <option value="2026-12-23" class="bg-surface text-white">Wed, Dec 23, 2026 (Archive)</option>
               </select>
             </div>
-            <!-- Refresh Daily Top 10 (AI) Button -->
+            <!-- Refresh Live Cricket News Button -->
             <button id="refreshNewsBtn" onclick="refreshDailyNewsAI()"
               class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-gradient-to-r from-cyanAI to-emeraldLive text-obsidian text-xs font-black hover:opacity-95 transition shadow-lg">
               <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 12a9 9 0 0 1-9 9m9-9a9 9 0 0 0-9-9m9 9H3m9 9a9 9 0 0 1-9-9m9 9c1.66 0 3-4.03 3-9s-1.34-9-3-9m0 18c-1.66 0-3-4.03-3-9s1.34-9 3-9"/></svg>
-              Refresh Daily Top 10 (AI)
+              Checking live news…
             </button>
           </div>
         </div>
@@ -213,6 +211,7 @@
 
         <!-- News Grid -->
         <div id="newsGrid" class="grid grid-cols-1 md:grid-cols-2 gap-3"></div>
+        <div id="newsSources" class="flex flex-wrap items-center gap-x-3 gap-y-1"></div>
       </section>
     </div>
 

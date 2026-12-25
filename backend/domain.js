@@ -138,9 +138,12 @@ function nextPredictionOver(balls, innings) {
   return targetOverHasStarted ? null : targetOverIndex + 1;
 }
 
-function moderationDecision(configured, result) {
+function moderationDecision(configured, result, fallbackMode = 'strict') {
   if (!configured) return { allowed: true };
   if (result?.status !== 200) {
+    if (fallbackMode === 'local' && [502, 503, 504].includes(result?.status)) {
+      return { allowed: true, mode: 'local-fallback' };
+    }
     return {
       allowed: false,
       status: result?.status === 504 ? 503 : 502,

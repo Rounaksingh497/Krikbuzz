@@ -6,7 +6,11 @@
     const AUTH_KEY = 'krikbuzz_live_v2_token';
     const REMIND_KEY = 'krikbuzz_live_v2_reminders';
     const NEWS_PREFIX = 'krikbuzz_news_';
-    const TODAY_DATE = '2026-12-24';
+    const NEWS_SUCCESS_PREFIX = 'krikbuzz_news_success_';
+    const NEWS_ATTEMPT_PREFIX = 'krikbuzz_news_attempt_';
+    const NEWS_REFRESH_INTERVAL_MS = 8 * 60 * 60 * 1000;
+    const NEWS_RETRY_INTERVAL_MS = 5 * 60 * 1000;
+    const NEWS_TIME_ZONE = 'Asia/Kolkata';
 
     localStorage.removeItem('krikbuzz_live_v2_ai_cfg');
 
@@ -607,9 +611,14 @@
     let activeMatchId = 'demo';
     let matchFilter = 'all';
     let newsCategory = 'All';
-    let newsDate = TODAY_DATE;
+    let newsDate = getIndiaDate();
+    let lastObservedNewsDate = newsDate;
     let activeMcTab = 'feed';
     let scorecardInnIdx = 0;
+    let newsRefreshTimer = null;
+    let newsRefreshInFlight = false;
+    let newsLastAttemptAt = {};
+    let newsLastSuccessAt = {};
 
     let clientRenderedBalls = {};
 
@@ -639,6 +648,42 @@
       return aiServerConfig;
     }
 
+    function getIndiaDate(date = new Date()) {
+      const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: NEWS_TIME_ZONE,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+      }).formatToParts(date);
+      const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
+      return `${values.year}-${values.month}-${values.day}`;
+    }
+
+    function getIndiaTime(date = new Date()) {
+      return new Intl.DateTimeFormat('en-IN', {
+        timeZone: NEWS_TIME_ZONE,
+        hour: 'numeric',
+        minute: '2-digit'
+      }).format(date);
+    }
+
+    function getPreviousDate(dateText) {
+      const [year, month, day] = dateText.split('-').map(Number);
+      return getIndiaDate(new Date(Date.UTC(year, month - 1, day - 1, 12)));
+    }
+
+    function updateNewsDateOptions() {
+      const select = document.getElementById('newsDateSelect');
+      const today = getIndiaDate();
+      const yesterday = getPreviousDate(today);
+      select.replaceChildren(
+        new Option(`Today · ${today}`, today),
+        new Option(`Yesterday · ${yesterday}`, yesterday)
+      );
+      if (newsDate !== today && newsDate !== yesterday) newsDate = today;
+      select.value = newsDate;
+    }
+
     async function refreshAiStatus() {
       try {
         const res = await fetch('/api/ai/status');
@@ -664,7 +709,9 @@
         });
         const data = await res.json();
         if (!res.ok) return { ok: false, error: data.error || `AI backend returned HTTP ${res.status}` };
-        return data.text ? { ok: true, text: data.text } : { ok: false, error: 'Empty response from AI backend' };
+        return data.text
+          ? { ok: true, text: data.text, sources: Array.isArray(data.sources) ? data.sources : [] }
+          : { ok: false, error: 'Empty response from AI backend' };
       } catch (err) {
         return { ok: false, error: err?.name === 'AbortError' ? 'AI request timed out' : (err?.message || 'AI backend network error') };
       } finally {
@@ -989,6 +1036,7 @@
       }
       const liveM = DB.liveMatches[matchId];
       const pastM = PAST_MATCHES.find(x => x.id === matchId);
+      const upcomingM = UPCOMING_MATCHES.find(x => x.id === matchId);
 
       let context = {};
       if (liveM) {
@@ -1000,8 +1048,16 @@
         };
       } else if (pastM) {
         context = {
-          title: pastM.title, status: 'COMPLETED', result: pastM.result, scores: pastM.scores,
+          title: pastM.title, status: 'COMPLETED', format: pastM.format, venue: pastM.venue,
+          date: pastM.dateText, result: pastM.result, scores: pastM.scores,
           highlights: pastM.highlights, innings: pastM.innings.map(i => ({ team: i.team, score: i.score, batters: i.batters.slice(0,4), bowlers: i.bowlers.slice(0,3) }))
+        };
+      } else if (upcomingM) {
+        context = {
+          title: upcomingM.title, status: 'UPCOMING', series: upcomingM.series, format: upcomingM.format,
+          teams: upcomingM.teams, date: upcomingM.dateText, kickoff: upcomingM.kickoffIST,
+          venue: upcomingM.venue, preview: upcomingM.preview, pitchReport: upcomingM.pitchReport,
+          playersToWatch: upcomingM.playersToWatch
         };
       }
 
@@ -1029,17 +1085,80 @@
         if (/won|result|status/.test(q)) return pastM.result;
         if (/top scorer|most runs|highest/.test(q)) return pastM.highlights[0];
         if (/bowl|wicket/.test(q)) return pastM.highlights[1] || pastM.result;
+      } else if (upcomingM) {
+        if (/when|date|time|kick.?off|start/.test(q)) return `${upcomingM.title} is scheduled for ${upcomingM.dateText} at ${upcomingM.kickoffIST}.`;
+        if (/where|venue|ground|stadium/.test(q)) return `${upcomingM.title} will be played at ${upcomingM.venue}.`;
+        if (/pitch|surface|condition/.test(q)) return upcomingM.pitchReport;
+        if (/player|watch|key player/.test(q)) return `Players to watch: ${upcomingM.playersToWatch.join(', ')}.`;
+        if (/preview|series|about/.test(q)) return `${upcomingM.preview} ${upcomingM.pitchReport}`;
+        if (/won|result|score|top scorer|most runs|highest|bowl|wicket/.test(q)) {
+          return `${upcomingM.title} has not started yet, so there is no score or result recorded.`;
+        }
       }
       return `I can only answer using recorded match data. That detail is not available in the stored match log.`;
     }
 
     // ==================== NEWS MANAGEMENT ====================
-    function getNewsForDate(dateStr) {
+    function getNewsRecord(dateStr) {
       try {
-        const raw = localStorage.getItem(NEWS_PREFIX + dateStr);
-        if (raw) return JSON.parse(raw);
-      } catch {}
-      return dateStr === '2026-12-23' ? ARCHIVE_NEWS_2026_12_23 : DEFAULT_NEWS_2026_12_24;
+        const parsed = JSON.parse(localStorage.getItem(NEWS_PREFIX + dateStr) || 'null');
+        if (parsed && Array.isArray(parsed.items)) {
+          return {
+            items: parsed.items,
+            updatedAt: Number(parsed.updatedAt) || 0,
+            sources: Array.isArray(parsed.sources) ? parsed.sources : []
+          };
+        }
+      } catch (error) {
+        console.error('Could not read cached cricket news:', error);
+      }
+      return { items: [], updatedAt: 0, sources: [] };
+    }
+
+    function getNewsForDate(dateStr) {
+      return getNewsRecord(dateStr).items;
+    }
+
+    function getNewsLastAttemptAt(dateStr) {
+      try {
+        const stored = Number(localStorage.getItem(NEWS_ATTEMPT_PREFIX + dateStr));
+        return Math.max(newsLastAttemptAt[dateStr] || 0, Number.isFinite(stored) ? stored : 0);
+      } catch (error) {
+        console.error('Could not read the last news attempt time:', error);
+        return newsLastAttemptAt[dateStr] || 0;
+      }
+    }
+
+    function getNewsLastSuccessAt(dateStr) {
+      try {
+        const stored = Number(localStorage.getItem(NEWS_SUCCESS_PREFIX + dateStr));
+        const cachedAt = getNewsRecord(dateStr).updatedAt;
+        const lastSuccessAt = Math.max(newsLastSuccessAt[dateStr] || 0, Number.isFinite(stored) ? stored : 0, cachedAt);
+        newsLastSuccessAt[dateStr] = lastSuccessAt;
+        return lastSuccessAt;
+      } catch (error) {
+        console.error('Could not read the last successful news refresh time:', error);
+        return Math.max(newsLastSuccessAt[dateStr] || 0, getNewsRecord(dateStr).updatedAt);
+      }
+    }
+
+    function getNewsNextRefreshAt(dateStr) {
+      const lastSuccessAt = getNewsLastSuccessAt(dateStr);
+      const lastAttemptAt = getNewsLastAttemptAt(dateStr);
+      const successDueAt = lastSuccessAt ? lastSuccessAt + NEWS_REFRESH_INTERVAL_MS : 0;
+      const retryDueAt = lastAttemptAt ? lastAttemptAt + NEWS_RETRY_INTERVAL_MS : 0;
+      return Math.max(Date.now(), successDueAt, retryDueAt);
+    }
+
+    function formatNewsDate(dateStr) {
+      const [year, month, day] = dateStr.split('-').map(Number);
+      return new Intl.DateTimeFormat('en-IN', {
+        timeZone: NEWS_TIME_ZONE,
+        weekday: 'long',
+        day: 'numeric',
+        month: 'long',
+        year: 'numeric'
+      }).format(new Date(Date.UTC(year, month - 1, day, 12)));
     }
 
     function setNewsCategory(cat) {
@@ -1054,69 +1173,245 @@
     }
 
     function handleNewsDateChange(d) {
-      newsDate = d;
-      renderNewsGrid();
+      loadSelectedNewsDate(d);
     }
 
     function renderNewsGrid() {
-      const items = getNewsForDate(newsDate);
+      const record = getNewsRecord(newsDate);
+      const items = record.items;
       const filtered = newsCategory === 'All' ? items : items.filter(n => n.category === newsCategory);
       const badge = document.getElementById('newsSourceBadge');
-      const cfg = getAiConfig();
-      const hasCustom = !!localStorage.getItem(NEWS_PREFIX + newsDate);
-      badge.textContent = hasCustom && cfg?.configured ? `Refreshed via ${cfg.provider.toUpperCase()}` : (newsDate === TODAY_DATE ? 'Pre-seeded Dec 24' : 'Archive Dec 23');
+      const isToday = newsDate === getIndiaDate();
+      badge.textContent = record.updatedAt
+        ? `Live · Updated ${getIndiaTime(new Date(record.updatedAt))} IST`
+        : (isToday ? 'Live news loading' : 'No saved edition');
 
       const grid = document.getElementById('newsGrid');
-      grid.innerHTML = filtered.map(n => `
+      grid.innerHTML = filtered.length ? filtered.map(n => `
         <article onclick="openNewsModal(${n.rank})" class="news-card cursor-pointer rounded-2xl bg-surface border border-slateline p-4 card-hover flex gap-3.5 items-start">
           <div class="w-9 h-9 rounded-xl bg-obsidian border border-slateline flex items-center justify-center text-sm font-black text-goldHit tabular-nums shrink-0">#${n.rank}</div>
           <div class="min-w-0 flex-1">
             <div class="flex items-center flex-wrap gap-2 mb-1">
               <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-cyanAI/15 text-cyanAI border border-cyanAI/30">${escapeHtml(n.category)}</span>
-              <span class="text-[10px] text-slate-500 tabular-nums">${escapeHtml(n.publishedAt)} · ${escapeHtml(n.readTime || '2 min')}</span>
+              <span class="text-[10px] text-slate-500 tabular-nums">${escapeHtml(n.publishedAt)} · ${escapeHtml(n.sourceName || n.readTime || '2 min')}</span>
             </div>
             <h3 class="text-sm font-extrabold text-white leading-snug line-clamp-2">${escapeHtml(n.title)}</h3>
             <p class="text-xs text-slate-400 mt-1 line-clamp-2 leading-relaxed">${escapeHtml(n.summary)}</p>
           </div>
-        </article>`).join('');
+        </article>`).join('') : `
+          <div class="md:col-span-2 rounded-2xl border border-slateline bg-surface p-5 text-sm text-slate-400">
+            No verified cricket headlines are saved for ${escapeHtml(formatNewsDate(newsDate))}.
+          </div>`;
+
+      const sources = document.getElementById('newsSources');
+      const groundedSources = record.sources.filter(source => {
+        try { return new URL(source.uri).protocol === 'https:'; } catch { return false; }
+      });
+      sources.innerHTML = groundedSources.length
+        ? `<span class="text-xs font-bold text-slate-500">News sources:</span> ${groundedSources.map(source => `
+          <a href="${escapeHtml(source.uri)}" target="_blank" rel="noopener noreferrer" class="text-xs text-cyanAI underline underline-offset-2">${escapeHtml(source.title || new URL(source.uri).hostname)}</a>
+        `).join('')}`
+        : '';
+      updateNewsRefreshButton();
+    }
+
+    function updateNewsRefreshButton() {
+      const button = document.getElementById('refreshNewsBtn');
+      if (!button) return;
+      const today = getIndiaDate();
+      const isToday = newsDate === today;
+      const successAt = isToday ? getNewsLastSuccessAt(today) : 0;
+      const nextAt = isToday ? getNewsNextRefreshAt(today) : 0;
+      const remaining = nextAt - Date.now();
+      if (!isToday) {
+        button.textContent = 'Today’s news updates automatically';
+        button.disabled = true;
+      } else if (newsRefreshInFlight) {
+        button.textContent = 'Loading live cricket news…';
+        button.disabled = true;
+      } else if (remaining > 0) {
+        button.textContent = successAt && successAt + NEWS_REFRESH_INTERVAL_MS > Date.now()
+          ? `Next update ${getIndiaTime(new Date(nextAt))} IST`
+          : `Retry at ${getIndiaTime(new Date(nextAt))} IST`;
+        button.disabled = true;
+      } else {
+        button.textContent = 'Live news refresh due';
+        button.disabled = false;
+      }
+    }
+
+    function saveNewsEdition(date, items, sources, updatedAt = Date.now()) {
+      localStorage.setItem(NEWS_PREFIX + date, JSON.stringify({ items, updatedAt, sources }));
+      if (date !== getIndiaDate()) return;
+      newsLastAttemptAt[date] = updatedAt;
+      newsLastSuccessAt[date] = updatedAt;
+      try {
+        localStorage.setItem(NEWS_SUCCESS_PREFIX + date, String(updatedAt));
+        localStorage.setItem(NEWS_ATTEMPT_PREFIX + date, String(updatedAt));
+      } catch (error) {
+        console.error('Could not persist the successful news refresh time:', error);
+      }
+    }
+
+    async function fetchFeedNews(date) {
+      const response = await fetch(`/api/news?date=${encodeURIComponent(date)}`);
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || `News feed service returned HTTP ${response.status}.`);
+      if (data.date !== date || !Array.isArray(data.items) || !data.items.length) {
+        throw new Error(`No cricket headlines were found for ${formatNewsDate(date)}.`);
+      }
+      const items = data.items.filter(item =>
+        item && typeof item.title === 'string' && typeof item.summary === 'string' &&
+        typeof item.sourceUrl === 'string' && item.sourceUrl.startsWith('https://')
+      );
+      if (!items.length) throw new Error('The cricket feeds returned no usable headlines.');
+      const sources = Array.isArray(data.sources) ? data.sources.filter(source => {
+        try { return typeof source.uri === 'string' && new URL(source.uri).protocol === 'https:'; } catch { return false; }
+      }) : [];
+      saveNewsEdition(date, items, sources, Number(data.updatedAt) || Date.now());
+      return items;
     }
 
     async function refreshDailyNewsAI() {
       const cfg = getAiConfig();
       const notice = document.getElementById('newsInlineNotice');
-      if (!cfg || !cfg.configured) {
-        notice.classList.remove('hidden');
-        notice.textContent = 'AI news refresh is unavailable. Showing the built-in cricket news edition.';
+      const dateRequested = getIndiaDate();
+      if (newsDate !== dateRequested || newsRefreshInFlight) return;
+      if (Date.now() < getNewsNextRefreshAt(dateRequested)) {
+        updateNewsRefreshButton();
         return;
+      }
+
+      newsRefreshInFlight = true;
+      newsLastAttemptAt[dateRequested] = Date.now();
+      try {
+        localStorage.setItem(NEWS_ATTEMPT_PREFIX + dateRequested, String(newsLastAttemptAt[dateRequested]));
+      } catch (error) {
+        console.error('Could not persist the last news attempt time:', error);
       }
       notice.classList.add('hidden');
       const grid = document.getElementById('newsGrid');
-      grid.innerHTML = Array(6).fill(`<div class="h-28 rounded-2xl shimmer-card border border-slateline"></div>`).join('');
+      if (!getNewsForDate(dateRequested).length) {
+        grid.innerHTML = Array(6).fill(`<div class="h-28 rounded-2xl shimmer-card border border-slateline"></div>`).join('');
+      }
+      updateNewsRefreshButton();
 
-      const res = await callUserAI({
-        system: 'Return strictly a JSON array of 10 cricket news items focusing on Indian and world cricket. Each object must have: rank (1-10), category ("India"|"IPL 2027"|"Women"|"World Cricket"), title, summary (2 concise sentences), readTime, publishedAt, bullets (array of 3 short strings). No markdown fences.',
-        prompt: `Provide the Top 10 cricket news briefing for ${newsDate}.`,
-        jsonMode: true,
-        useSearchGrounding: cfg.provider === 'gemini',
-        timeoutMs: 22000
-      });
-
-      if (res.ok) {
+      let refreshError = cfg?.configured && cfg.provider === 'gemini'
+        ? 'Gemini live search did not return a complete briefing.'
+        : 'Gemini is not configured.';
+      if (cfg?.configured && cfg.provider === 'gemini') {
         try {
-          const cleaned = res.text.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
-          const parsed = JSON.parse(cleaned);
-          const arr = Array.isArray(parsed) ? parsed : (parsed.items || parsed.news || []);
-          if (arr.length >= 3) {
-            localStorage.setItem(NEWS_PREFIX + newsDate, JSON.stringify(arr.slice(0, 10)));
-            showToast(`Refreshed Top ${arr.length} daily cricket news via ${cfg.provider.toUpperCase()}!`, 'emerald');
-            renderNewsGrid();
-            return;
+          const res = await callUserAI({
+            system: 'Use Google Search results as the source of truth; do not rely on model memory. Return strictly a JSON array of up to 10 current cricket news items. Each object must have: rank, category ("India"|"IPL 2027"|"Women"|"World Cricket"), title, summary (2 concise factual sentences), readTime, publishedAt (use the real source publication time in IST when available; otherwise say "Time not reported"), and bullets (array of 3 short factual strings). Include only stories supported by search results, prefer stories published today, and do not invent facts or timestamps. No markdown fences.',
+            prompt: `Find the latest real cricket news for ${formatNewsDate(dateRequested)}. Current time: ${getIndiaTime(new Date())} IST. Focus on stories published today and current match developments; search the live web now and return only verifiable headlines.`,
+            jsonMode: true,
+            useSearchGrounding: true,
+            timeoutMs: 25000
+          });
+          refreshError = res.error || refreshError;
+          if (res.ok && getIndiaDate() === dateRequested) {
+            const cleaned = res.text.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
+            const parsed = JSON.parse(cleaned);
+            const received = Array.isArray(parsed) ? parsed : (parsed.items || parsed.news || []);
+            const categories = ['India', 'IPL 2027', 'Women', 'World Cricket'];
+            const items = received.filter(item =>
+              item && typeof item.title === 'string' && typeof item.summary === 'string'
+            ).slice(0, 10).map((item, index) => ({
+              rank: index + 1,
+              category: categories.includes(item.category) ? item.category : 'World Cricket',
+              title: item.title.slice(0, 220),
+              summary: item.summary.slice(0, 700),
+              readTime: typeof item.readTime === 'string' ? item.readTime.slice(0, 20) : '2 min',
+              publishedAt: typeof item.publishedAt === 'string' ? item.publishedAt.slice(0, 80) : 'Time not reported',
+              bullets: Array.isArray(item.bullets) ? item.bullets.filter(b => typeof b === 'string').slice(0, 3) : []
+            }));
+            const sources = (res.sources || []).filter(source => {
+              try { return typeof source.uri === 'string' && new URL(source.uri).protocol === 'https:'; } catch { return false; }
+            }).slice(0, 10);
+            if (items.length >= 3 && sources.length > 0) {
+              saveNewsEdition(dateRequested, items, sources);
+              showToast(`Loaded ${items.length} AI cricket headlines.`, 'emerald');
+              newsRefreshInFlight = false;
+              renderNewsGrid();
+              scheduleNewsRefresh();
+              return;
+            }
+            refreshError = 'Gemini did not return enough headlines with source links.';
           }
-        } catch {}
+        } catch (error) {
+          refreshError = `Gemini briefing failed: ${error.message}`;
+        }
+      }
+
+      try {
+        const items = await fetchFeedNews(dateRequested);
+        notice.classList.remove('hidden');
+        notice.textContent = `Showing ${items.length} current cricket headlines from live publisher feeds. AI briefing unavailable: ${refreshError}`;
+        showToast(`Loaded ${items.length} live cricket headlines from publisher feeds.`, 'emerald');
+        newsRefreshInFlight = false;
+        renderNewsGrid();
+        scheduleNewsRefresh();
+        return;
+      } catch (error) {
+        refreshError += ` Live feeds also failed: ${error.message}`;
       }
       notice.classList.remove('hidden');
-      notice.innerHTML = `<span>Could not parse live AI response (${escapeHtml(res.error || 'format error')}). Showing cached Dec 24 edition.</span>`;
+      notice.textContent = `News refresh failed (${refreshError}). Any saved edition is kept; retrying after a 5-minute backoff.`;
+      newsRefreshInFlight = false;
       renderNewsGrid();
+      scheduleNewsRefresh();
+    }
+
+    async function loadSelectedNewsDate(date) {
+      newsDate = date;
+      updateNewsDateOptions();
+      renderNewsGrid();
+      if (getNewsForDate(date).length) return;
+      const notice = document.getElementById('newsInlineNotice');
+      notice.classList.add('hidden');
+      try {
+        const items = await fetchFeedNews(date);
+        showToast(`Loaded ${items.length} cricket headlines for ${date}.`, 'emerald');
+        renderNewsGrid();
+      } catch (error) {
+        notice.classList.remove('hidden');
+        notice.textContent = `Could not load news for ${date}: ${error.message}`;
+      }
+    }
+
+    function scheduleNewsRefresh() {
+      clearTimeout(newsRefreshTimer);
+      const today = getIndiaDate();
+      const dueAt = getNewsNextRefreshAt(today);
+      updateNewsRefreshButton();
+      if (dueAt <= Date.now()) {
+        if (newsDate !== today) {
+          newsDate = today;
+          updateNewsDateOptions();
+          renderNewsGrid();
+        }
+        refreshDailyNewsAI();
+        return;
+      }
+      newsRefreshTimer = setTimeout(() => {
+        newsDate = getIndiaDate();
+        updateNewsDateOptions();
+        renderNewsGrid();
+        scheduleNewsRefresh();
+      }, dueAt - Date.now());
+    }
+
+    function checkNewsSchedule() {
+      const currentDate = getIndiaDate();
+      if (currentDate !== lastObservedNewsDate) {
+        lastObservedNewsDate = currentDate;
+        newsDate = currentDate;
+        updateNewsDateOptions();
+        renderNewsGrid();
+      } else if (document.getElementById('newsDateSelect').options.length === 0) {
+        updateNewsDateOptions();
+      }
+      scheduleNewsRefresh();
     }
 
     function openNewsModal(rank) {
@@ -1130,12 +1425,17 @@
         </div>
         <h2 id="newsModalTitle" class="text-base sm:text-lg font-black text-white leading-snug">${escapeHtml(n.title)}</h2>
         <p class="text-xs sm:text-sm text-slate-300 mt-2.5 leading-relaxed">${escapeHtml(n.summary)}</p>
-        <div class="mt-4 pt-3 border-t border-slateline">
-          <h3 class="text-[10px] font-bold uppercase tracking-wider text-emeraldLive mb-2">AI Key Takeaways</h3>
-          <ul class="list-disc list-inside text-xs text-slate-200 space-y-1.5">
-            ${(n.bullets || []).map(b => `<li>${escapeHtml(b)}</li>`).join('')}
-          </ul>
-        </div>`;
+        ${(n.bullets || []).length ? `
+          <div class="mt-4 pt-3 border-t border-slateline">
+            <h3 class="text-[10px] font-bold uppercase tracking-wider text-emeraldLive mb-2">Key Takeaways</h3>
+            <ul class="list-disc list-inside text-xs text-slate-200 space-y-1.5">
+              ${n.bullets.map(b => `<li>${escapeHtml(b)}</li>`).join('')}
+            </ul>
+          </div>
+        ` : ''}
+        ${n.sourceUrl && n.sourceUrl.startsWith('https://') ? `
+          <a href="${escapeHtml(n.sourceUrl)}" target="_blank" rel="noopener noreferrer" class="inline-flex mt-3 text-xs font-bold text-cyanAI underline underline-offset-2">Read original at ${escapeHtml(n.sourceName || 'publisher')}</a>
+        ` : ''}`;
       document.getElementById('newsModal').classList.remove('hidden');
     }
     function closeNewsModal() { document.getElementById('newsModal').classList.add('hidden'); }
@@ -1655,6 +1955,9 @@
         input.value = '';
         chatTimestamps.push(Date.now());
         handleIncomingChat(res.data.message);
+        if (res.data.moderationMode === 'local-fallback' || res.data.moderationMode === 'local') {
+          showToast('Chat is using local safety checks; AI moderation is unavailable.', 'gold');
+        }
       }
       updateChatQuota();
     }
@@ -1670,7 +1973,11 @@
       const pid = 'p_' + Date.now();
       box.innerHTML += `<div id="${pid}" class="text-xs shimmer-text">Checking stored match data...</div>`;
       box.scrollTop = box.scrollHeight;
-      const res = await apiClient.request('POST', `/api/matches/${activeMatchId}/ask`, { question: q });
+      const isStaticMatch = PAST_MATCHES.some(match => match.id === activeMatchId)
+        || UPCOMING_MATCHES.some(match => match.id === activeMatchId);
+      const res = isStaticMatch
+        ? { status: 200, data: { answer: await answerMatchQuestion(activeMatchId, q) } }
+        : await apiClient.request('POST', `/api/matches/${activeMatchId}/ask`, { question: q });
       const el = document.getElementById(pid);
       if (el) {
         el.className = 'text-xs text-slate-200 leading-relaxed';
@@ -1944,11 +2251,23 @@
     // Offline detector
     window.addEventListener('offline', () => document.getElementById('networkOfflineBanner').classList.remove('hidden'));
     window.addEventListener('online', () => document.getElementById('networkOfflineBanner').classList.add('hidden'));
+    window.addEventListener('storage', (event) => {
+      if (event.key?.startsWith(NEWS_PREFIX) || event.key?.startsWith(NEWS_SUCCESS_PREFIX) || event.key?.startsWith(NEWS_ATTEMPT_PREFIX)) {
+        renderNewsGrid();
+        scheduleNewsRefresh();
+      }
+    });
+    document.addEventListener('visibilitychange', checkNewsSchedule);
 
     // ==================== BOOT ====================
     window.addEventListener('DOMContentLoaded', () => {
       initializeMatchRail();
-      refreshAiStatus();
+      updateNewsDateOptions();
+      renderNewsGrid();
+      refreshAiStatus().then(() => {
+        renderNewsGrid();
+        scheduleNewsRefresh();
+      });
       loadBackendState().catch(error => {
         console.error('Krikbuzz backend initialization failed:', error);
         DB.liveMatches = {};
@@ -1963,5 +2282,6 @@
       });
       setInterval(updateCountdownUI, 1000);
       setInterval(updateChatQuota, 1000);
+      setInterval(checkNewsSchedule, 30_000);
       if (!navigator.onLine) document.getElementById('networkOfflineBanner').classList.remove('hidden');
     });
