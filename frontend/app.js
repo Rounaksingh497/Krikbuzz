@@ -11,6 +11,13 @@
     const NEWS_REFRESH_INTERVAL_MS = 8 * 60 * 60 * 1000;
     const NEWS_RETRY_INTERVAL_MS = 5 * 60 * 1000;
     const NEWS_TIME_ZONE = 'Asia/Kolkata';
+    const API_BASE_URL = typeof window.KRIKBUZZ_API_BASE_URL === 'string'
+      ? window.KRIKBUZZ_API_BASE_URL.trim().replace(/\/+$/, '')
+      : '';
+
+    function apiUrl(path) {
+      return API_BASE_URL ? `${API_BASE_URL}${path}` : path;
+    }
 
     localStorage.removeItem('krikbuzz_live_v2_ai_cfg');
 
@@ -686,7 +693,7 @@
 
     async function refreshAiStatus() {
       try {
-        const res = await fetch('/api/ai/status');
+        const res = await fetch(apiUrl('/api/ai/status'));
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || `Backend returned HTTP ${res.status}`);
         aiServerConfig = data;
@@ -701,7 +708,7 @@
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
-        const res = await fetch('/api/ai/generate', {
+        const res = await fetch(apiUrl('/api/ai/generate'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ prompt, system, jsonMode, useSearchGrounding }),
@@ -877,7 +884,7 @@
           [WebSocket.OPEN, WebSocket.CONNECTING].includes(liveSocket.readyState)) return;
       if (liveSocket && liveSocket.readyState < WebSocket.CLOSING) liveSocket.close(1000, 'Match changed');
 
-      const url = new URL('/ws', window.location.href);
+      const url = new URL('/ws', API_BASE_URL || window.location.href);
       url.protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       url.searchParams.set('matchId', matchId);
       url.searchParams.set('since', String(DB.liveMatches[url.searchParams.get('matchId')].lastSeq || 0));
@@ -1000,7 +1007,7 @@
         if (currentToken) headers.Authorization = `Bearer ${currentToken}`;
 
         try {
-          const response = await fetch(path, {
+          const response = await fetch(apiUrl(path), {
             method,
             headers,
             body: body === null ? undefined : JSON.stringify(body)
@@ -1254,7 +1261,7 @@
     }
 
     async function fetchFeedNews(date) {
-      const response = await fetch(`/api/news?date=${encodeURIComponent(date)}`);
+      const response = await fetch(apiUrl(`/api/news?date=${encodeURIComponent(date)}`));
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || `News feed service returned HTTP ${response.status}.`);
       if (data.date !== date || !Array.isArray(data.items) || !data.items.length) {

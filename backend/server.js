@@ -57,6 +57,34 @@ const DEMO_BOWLERS = ['Maheesh Theekshana', 'Matheesha Pathirana', 'Wanindu Hasa
 let simulatorTimer;
 
 const app = express();
+function isAllowedFrontendOrigin(origin, requestHost) {
+  if (!origin) return true;
+  try {
+    if (new URL(origin).host.toLowerCase() === String(requestHost || '').toLowerCase()) return true;
+  } catch {
+    return false;
+  }
+  return (process.env.FRONTEND_ORIGIN || '')
+    .split(',')
+    .map((allowedOrigin) => allowedOrigin.trim())
+    .filter(Boolean)
+    .includes(origin);
+}
+
+app.use((req, res, next) => {
+  const origin = req.get('Origin');
+  if (origin && !isAllowedFrontendOrigin(origin, req.get('host'))) {
+    return res.status(403).json({ error: 'Origin not allowed.' });
+  }
+  if (origin) {
+    res.set('Access-Control-Allow-Origin', origin);
+    res.vary('Origin');
+    res.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.set('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  }
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  return next();
+});
 app.use(express.json({ limit: '32kb' }));
 
 function getAiConfig() {
@@ -821,6 +849,11 @@ function setupWebSocket(server) {
   const wss = new WebSocketServer({ noServer: true });
   server.on('upgrade', (request, socket, head) => {
     const url = new URL(request.url, 'http://localhost');
+    if (!isAllowedFrontendOrigin(request.headers.origin, request.headers.host)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     if (url.pathname !== '/ws') {
       socket.destroy();
       return;
@@ -939,7 +972,7 @@ async function startServer() {
   const port = Number(process.env.PORT) || 3000;
   const server = http.createServer(app);
   setupWebSocket(server);
-  server.listen(port, () => console.log(`Krikbuzz Live listening at http://localhost:${port}`));
+  server.listen(port, '0.0.0.0', () => console.log(`Krikbuzz Live listening on port ${port}`));
   const uri = (process.env.MONGODB_URI || '').trim();
   if (!uri) {
     console.error('MongoDB is unavailable: configure MONGODB_URI to enable persisted API routes.');
