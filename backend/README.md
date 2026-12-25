@@ -1,0 +1,29 @@
+# Krikbuzz Live backend
+
+Node.js/Express backend with MongoDB persistence for users, the live `demo` match and its balls, over predictions, and chat messages. The server continues to serve the existing frontend and keeps all AI provider credentials on the server.
+
+## Run locally
+
+1. Use Node.js 20.19 or newer and start MongoDB.
+2. Copy `.env.example` to `.env`; configure `MONGODB_URI` and a random `JWT_SECRET` of at least 32 characters. Add comma-separated administrator email addresses to `ADMIN_EMAILS` if needed.
+3. Optionally set `AI_PROVIDER`, `AI_MODEL`, and `AI_API_KEY` for hosted moderation, match answers, and commentary. Supported providers are Gemini, Groq, and OpenRouter. Never put provider credentials in frontend code or browser storage.
+4. Run `npm install`, then `npm start` and open `http://localhost:3000`.
+
+The demo match is seeded once, then its persisted simulator emits a ball every 5 seconds. Score and feed changes are applied incrementally in the browser rather than rebuilding the page. `GET /api/health` returns `{ "status": "ok" }`; API data routes return an explicit 503 while MongoDB is unavailable. WebSocket clients connect to `/ws?matchId=demo&since=<seq>`; historical balls are replayed in sequence before queued live events.
+
+## API
+
+- `POST /api/auth/signup`, `POST /api/auth/login`, and authenticated `GET /api/auth/me`
+- `GET /api/matches` and `GET /api/matches/:id/balls?since=<seq>`
+- Authenticated `POST` / `GET /api/matches/:id/predictions`
+- `GET /api/leaderboard`
+- `GET` / authenticated `POST /api/matches/:id/chat`
+- `POST /api/matches/:id/ask` (answers only from saved match data)
+- Admin-only `POST /api/matches/:id/simulate` with optional `{ "forceOutcome": "4" }`
+- Existing server-side `/api/ai/status` and `/api/ai/generate` provider proxy
+
+Signup always ignores client-supplied roles; only addresses in `ADMIN_EMAILS` receive the admin role. Passwords are bcrypt-hashed and sessions use signed JWTs.
+
+## Validation
+
+Run `npm test` and `npm run build` from this directory.

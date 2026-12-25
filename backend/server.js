@@ -1,0 +1,797 @@
+const path = require('node:path');
+const http = require('node:http');
+const express = require('express');
+const jwt = require('jsonwebtoken');
+const bcrypt = require('bcryptjs');
+const mongoose = require('mongoose');
+const { WebSocketServer, WebSocket } = require('ws');
+const {
+  DEMO_MATCH,
+  buildLocalAnswer,
+  isGroundedAskAnswer,
+  isSupportedAsk,
+  makeBall,
+  matchIdFrom,
+  moderationDecision,
+  nextPredictionOver,
+  presentMatch,
+  publicUser,
+  reconcileBatterState,
+  scoreBalls,
+  seedDemoBalls
+} = require('./domain');
+const { Ball, ChatMessage, Match, Prediction, User } = require('./models');
+
+const frontendPath = path.resolve(__dirname, '..', 'frontend');
+const providers = {
+  gemini: {
+    defaultModel: 'gemini-2.5-flash',
+    endpoint: (model) => `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`
+  },
+  groq: {
+    defaultModel: 'llama-3.3-70b-versatile',
+    endpoint: () => 'https://api.groq.com/openai/v1/chat/completions'
+  },
+  openrouter: {
+    defaultModel: 'openai/gpt-4o-mini',
+    endpoint: () => 'https://openrouter.ai/api/v1/chat/completions'
+  }
+};
+const chatWindows = new Map();
+const matchLocks = new Map();
+const socketsByMatch = new Map();
+const AI_REQUEST_LIMIT = 30;
+const AI_REQUEST_WINDOW_MS = 60_000;
+const CHAT_LIMIT = 5;
+const CHAT_WINDOW_MS = 10_000;
+const SIMULATION_INTERVAL_MS = 5000;
+const DEMO_BATTERS = ['Abhishek Sharma', 'Shubman Gill', 'Suryakumar Yadav', 'Tilak Varma'];
+const DEMO_BOWLERS = ['Maheesh Theekshana', 'Matheesha Pathirana', 'Wanindu Hasaranga', 'Nuwan Thushara'];
+let simulatorTimer;
+
+const app = express();
+app.use(express.json({ limit: '32kb' }));
+
+function getAiConfig() {
+  const providerName = (process.env.AI_PROVIDER || 'gemini').trim().toLowerCase();
+  const provider = providers[providerName];
+  const apiKey = (process.env.AI_API_KEY || '').trim();
+  return {
+    providerName,
+    provider,
+    apiKey,
+    model: (process.env.AI_MODEL || provider?.defaultModel || '').trim(),
+    configured: Boolean(provider && apiKey)
+  };
+}
+
+function aiRateLimit(req, res, next) {
+  const now = Date.now();
+  const key = req.ip;
+  const current = chatWindows.get(`ai:${key}`);
+  const window = current && current.expiresAt > now
+    ? current
+    : { count: 0, expiresAt: now + AI_REQUEST_WINDOW_MS };
+  if (window.count >= AI_REQUEST_LIMIT) {
+    res.set('Retry-After', String(Math.ceil((window.expiresAt - now) / 1000)));
+    return res.status(429).json({ error: 'AI request limit reached. Try again shortly.' });
+  }
+  window.count += 1;
+  chatWindows.set(`ai:${key}`, window);
+  return next();
+}
+
+function extractProviderText(providerName, payload) {
+  if (providerName === 'gemini') {
+    return payload?.candidates?.[0]?.content?.parts?.map((part) => part.text || '').join('').trim() || '';
+  }
+  return payload?.choices?.[0]?.message?.content?.trim() || '';
+}
+
+async function generateWithProvider(config, { prompt, system, jsonMode, useSearchGrounding }) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 25_000);
+  try {
+    let response;
+    if (config.providerName === 'gemini') {
+      const body = { contents: [{ parts: [{ text: prompt }] }] };
+      if (system) body.systemInstruction = { parts: [{ text: system }] };
+      if (useSearchGrounding) body.tools = [{ google_search: {} }];
+      if (jsonMode && !useSearchGrounding) body.generationConfig = { responseMimeType: 'application/json' };
+      response = await fetch(config.provider.endpoint(config.model), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': config.apiKey },
+        body: JSON.stringify(body),
+        signal: controller.signal
+      });
+    } else {
+      const messages = [];
+      if (system) messages.push({ role: 'system', content: system });
+      messages.push({ role: 'user', content: prompt });
+      const body = { model: config.model, messages };
+      if (jsonMode) body.response_format = { type: 'json_object' };
+      response = await fetch(config.provider.endpoint(), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${config.apiKey}` },
+        body: JSON.stringify(body),
+        signal: controller.signal
+      });
+    }
+    if (!response.ok) return { status: 502, error: `${config.providerName} request failed (HTTP ${response.status}).` };
+    const text = extractProviderText(config.providerName, await response.json());
+    if (!text) return { status: 502, error: `${config.providerName} returned an empty response.` };
+    return { status: 200, text, provider: config.providerName, model: config.model };
+  } catch (error) {
+    if (error.name === 'AbortError') return { status: 504, error: 'AI provider request timed out.' };
+    console.error('AI provider request failed:', error.message);
+    return { status: 502, error: 'Could not reach the configured AI provider.' };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function databaseReady(req, res, next) {
+  if (mongoose.connection.readyState !== 1) {
+    return res.status(503).json({ error: 'MongoDB is unavailable. Configure MONGODB_URI and try again.' });
+  }
+  return next();
+}
+
+function jwtSecret() {
+  const secret = (process.env.JWT_SECRET || '').trim();
+  return secret.length >= 32 ? secret : '';
+}
+
+async function requireAuth(req, res, next) {
+  const secret = jwtSecret();
+  if (!secret) return res.status(503).json({ error: 'Authentication is unavailable: JWT_SECRET is not configured.' });
+  const header = req.get('authorization') || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : '';
+  if (!token) return res.status(401).json({ error: 'Authentication required.' });
+  try {
+    const payload = jwt.verify(token, secret);
+    const user = await User.findById(payload.sub);
+    if (!user) return res.status(401).json({ error: 'The authenticated user no longer exists.' });
+    req.user = user;
+    return next();
+  } catch {
+    return res.status(401).json({ error: 'Invalid or expired authentication token.' });
+  }
+}
+
+function requireAdmin(req, res, next) {
+  if (req.user?.role !== 'admin') return res.status(403).json({ error: 'Administrator role required.' });
+  return next();
+}
+
+function asyncRoute(handler) {
+  return (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
+}
+
+function publicBall(ballDoc) {
+  const ball = typeof ballDoc.toObject === 'function' ? ballDoc.toObject() : { ...ballDoc };
+  delete ball._id;
+  delete ball.__v;
+  return ball;
+}
+
+function ballEvent(ball) {
+  const payload = publicBall(ball);
+  return { ...payload, type: 'ball', ball: payload };
+}
+
+function publicPrediction(prediction) {
+  return {
+    id: String(prediction._id),
+    matchId: prediction.matchId,
+    userId: String(prediction.userId),
+    userName: prediction.userName,
+    innings: prediction.innings,
+    over: prediction.over,
+    bucket: prediction.bucket,
+    status: prediction.status,
+    actualRuns: prediction.actualRuns,
+    points: prediction.points
+  };
+}
+
+function publicMessage(message) {
+  return {
+    id: String(message._id),
+    matchId: message.matchId,
+    userId: String(message.userId),
+    userName: message.userName,
+    text: message.text,
+    ts: message.ts
+  };
+}
+
+async function getMatchAndBalls(matchId) {
+  const match = await Match.findById(matchId);
+  if (!match) return null;
+  const balls = await Ball.find({ matchId }).sort({ seq: 1 }).lean();
+  return { match, balls };
+}
+
+function adminEmails() {
+  return new Set((process.env.ADMIN_EMAILS || '').split(',').map((email) => email.trim().toLowerCase()).filter(Boolean));
+}
+
+app.get('/api/health', (req, res) => {
+  res.json({ status: 'ok' });
+});
+
+app.get('/api/ai/status', (req, res) => {
+  const config = getAiConfig();
+  const invalidProvider = !config.provider;
+  res.json({
+    configured: config.configured,
+    mode: config.configured ? 'live' : 'simulated',
+    provider: config.provider ? config.providerName : null,
+    model: config.provider ? config.model : null,
+    error: invalidProvider ? 'Unsupported AI_PROVIDER. Choose gemini, groq, or openrouter.' : null
+  });
+});
+
+app.post('/api/ai/generate', aiRateLimit, asyncRoute(async (req, res) => {
+  const { prompt, system = '', jsonMode = false, useSearchGrounding = false } = req.body || {};
+  if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 20_000) {
+    return res.status(400).json({ error: 'prompt must be a non-empty string of at most 20000 characters.' });
+  }
+  if (typeof system !== 'string' || system.length > 10_000) {
+    return res.status(400).json({ error: 'system must be a string of at most 10000 characters.' });
+  }
+  if (typeof jsonMode !== 'boolean' || typeof useSearchGrounding !== 'boolean') {
+    return res.status(400).json({ error: 'jsonMode and useSearchGrounding must be boolean values.' });
+  }
+  const config = getAiConfig();
+  if (!config.configured) {
+    return res.status(503).json({ error: 'AI provider is not configured. The application is using its simulated fallback.' });
+  }
+  const result = await generateWithProvider(config, { prompt, system, jsonMode, useSearchGrounding });
+  return res.status(result.status).json(result);
+}));
+
+app.post('/api/auth/signup', databaseReady, asyncRoute(async (req, res) => {
+  const { name, email, password } = req.body || {};
+  if (typeof name !== 'string' || name.trim().length < 2 || name.trim().length > 40) {
+    return res.status(400).json({ error: 'name must be between 2 and 40 characters.' });
+  }
+  if (typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) || email.length > 254) {
+    return res.status(400).json({ error: 'A valid email address is required.' });
+  }
+  if (typeof password !== 'string' || password.length < 8 || Buffer.byteLength(password, 'utf8') > 72) {
+    return res.status(400).json({ error: 'password must be at least 8 characters and no more than 72 UTF-8 bytes.' });
+  }
+  if (!jwtSecret()) return res.status(503).json({ error: 'Authentication is unavailable: JWT_SECRET is not configured.' });
+  const normalizedEmail = email.trim().toLowerCase();
+  if (await User.exists({ email: normalizedEmail })) return res.status(409).json({ error: 'An account with this email already exists.' });
+  const passwordHash = await bcrypt.hash(password, 12);
+  const role = adminEmails().has(normalizedEmail) ? 'admin' : 'fan';
+  let user;
+  try {
+    user = await User.create({ email: normalizedEmail, name: name.trim(), passwordHash, role });
+  } catch (error) {
+    if (error.code === 11000) return res.status(409).json({ error: 'An account with this email already exists.' });
+    throw error;
+  }
+  const token = jwt.sign({}, jwtSecret(), { subject: String(user._id), expiresIn: '7d' });
+  return res.status(201).json({ token, user: publicUser(user) });
+}));
+
+app.post('/api/auth/login', databaseReady, asyncRoute(async (req, res) => {
+  const { email, password } = req.body || {};
+  if (typeof email !== 'string' || typeof password !== 'string') {
+    return res.status(400).json({ error: 'email and password are required.' });
+  }
+  const user = await User.findOne({ email: email.trim().toLowerCase() }).select('+passwordHash');
+  if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
+    return res.status(401).json({ error: 'Email or password is incorrect.' });
+  }
+  if (!jwtSecret()) return res.status(503).json({ error: 'Authentication is unavailable: JWT_SECRET is not configured.' });
+  const token = jwt.sign({}, jwtSecret(), { subject: String(user._id), expiresIn: '7d' });
+  return res.json({ token, user: publicUser(user) });
+}));
+
+app.get('/api/auth/me', databaseReady, requireAuth, (req, res) => res.json({ user: publicUser(req.user) }));
+
+app.get('/api/matches', databaseReady, asyncRoute(async (req, res) => {
+  const matches = await Match.find({ status: 'live' }).sort({ createdAt: 1 }).lean();
+  const rows = await Promise.all(matches.map(async (match) => {
+    const balls = await Ball.find({ matchId: match._id }).sort({ seq: 1 }).lean();
+    return presentMatch(match, balls);
+  }));
+  return res.json({ matches: rows });
+}));
+
+app.get('/api/matches/:id/balls', databaseReady, asyncRoute(async (req, res) => {
+  const since = req.query.since === undefined ? 0 : Number(req.query.since);
+  if (!Number.isSafeInteger(since) || since < 0) return res.status(400).json({ error: 'since must be a non-negative sequence number.' });
+  if (!(await Match.exists({ _id: req.params.id }))) return res.status(404).json({ error: 'Match not found.' });
+  const balls = await Ball.find({ matchId: req.params.id, seq: { $gt: since } }).sort({ seq: 1 }).lean();
+  return res.json({ balls: balls.map(publicBall) });
+}));
+
+app.get('/api/matches/:id/chat', databaseReady, asyncRoute(async (req, res) => {
+  if (!(await Match.exists({ _id: req.params.id }))) return res.status(404).json({ error: 'Match not found.' });
+  const messages = await ChatMessage.find({ matchId: req.params.id }).sort({ ts: 1 }).limit(200).lean();
+  return res.json({ messages: messages.map(publicMessage) });
+}));
+
+app.get('/api/matches/:id/predictions', databaseReady, requireAuth, asyncRoute(async (req, res) => {
+  if (!(await Match.exists({ _id: req.params.id }))) return res.status(404).json({ error: 'Match not found.' });
+  const predictions = await Prediction.find({ matchId: req.params.id, userId: req.user._id }).sort({ createdAt: -1 }).limit(100).lean();
+  return res.json({ predictions: predictions.map(publicPrediction) });
+}));
+
+app.post('/api/matches/:id/predictions', databaseReady, requireAuth, asyncRoute(async (req, res) => {
+  const { innings, over, bucket } = req.body || {};
+  if (!Number.isSafeInteger(innings) || innings < 1 || !Number.isSafeInteger(over) || over < 1) {
+    return res.status(400).json({ error: 'innings and over must be positive integers (over is one-based).' });
+  }
+  if (!['0-5', '6-10', '11+'].includes(bucket)) return res.status(400).json({ error: 'bucket must be 0-5, 6-10, or 11+.' });
+  return serializeMatch(req.params.id, async () => {
+    const match = await Match.findById(req.params.id);
+    if (!match) return res.status(404).json({ error: 'Match not found.' });
+    if (match.status !== 'live' || innings !== match.innings) return res.status(409).json({ error: 'Predictions are locked for this innings.' });
+    if (over > match.maxOvers) return res.status(400).json({ error: `over cannot be greater than this match's ${match.maxOvers}-over limit.` });
+    const balls = await Ball.find({ matchId: match._id, innings }).sort({ seq: 1 }).lean();
+    if (over !== nextPredictionOver(balls, innings)) {
+      return res.status(409).json({ error: 'Prediction is locked for that over; choose the next over that has not started.' });
+    }
+    try {
+      const prediction = await Prediction.create({
+        matchId: matchIdFrom(match),
+        userId: req.user._id,
+        userName: req.user.name,
+        innings,
+        over,
+        bucket,
+        status: 'pending'
+      });
+      return res.status(201).json({ prediction: publicPrediction(prediction) });
+    } catch (error) {
+      if (error.code === 11000) return res.status(409).json({ error: 'A prediction is already locked for this innings and over.' });
+      throw error;
+    }
+  });
+}));
+
+app.get('/api/leaderboard', databaseReady, asyncRoute(async (req, res) => {
+  const users = await User.find({ role: 'fan' }).sort({ points: -1, exactHits: -1, name: 1 }).limit(100).lean();
+  return res.json({
+    leaderboard: users.map((user, index) => ({
+      rank: index + 1,
+      userId: String(user._id),
+      name: user.name,
+      points: user.points || 0,
+      exactHits: user.exactHits || 0,
+      closeHits: user.closeHits || 0,
+      streak: user.streak || 0
+    }))
+  });
+}));
+
+app.get('/api/matches/:id/leaderboard', databaseReady, asyncRoute(async (req, res) => {
+  if (!(await Match.exists({ _id: req.params.id }))) return res.status(404).json({ error: 'Match not found.' });
+  const users = await User.find({ role: 'fan' }).sort({ points: -1, exactHits: -1, name: 1 }).limit(100).lean();
+  return res.json({
+    leaderboard: users.map((user, index) => ({
+      rank: index + 1,
+      userId: String(user._id),
+      name: user.name,
+      points: user.points || 0,
+      exactHits: user.exactHits || 0,
+      closeHits: user.closeHits || 0,
+      streak: user.streak || 0
+    }))
+  });
+}));
+
+function hasUnsafeContent(text) {
+  return /\b(kill yourself|go die|racial slur)\b/i.test(text);
+}
+
+async function moderateChat(text) {
+  if (hasUnsafeContent(text)) return { allowed: false, reason: 'Message violates chat safety rules.' };
+  const config = getAiConfig();
+  if (!config.configured) return { allowed: true };
+  const result = await generateWithProvider(config, {
+    prompt: JSON.stringify({ message: text }),
+    system: 'Moderate the user message for targeted harassment, threats, hate, sexual exploitation, or self-harm encouragement. Return only JSON: {"allowed":true} or {"allowed":false,"reason":"short reason"}. Ordinary sports banter is allowed.',
+    jsonMode: true,
+    useSearchGrounding: false
+  });
+  return moderationDecision(true, result);
+}
+
+app.post('/api/matches/:id/chat', databaseReady, requireAuth, asyncRoute(async (req, res) => {
+  const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+  if (!text || text.length > 500) return res.status(400).json({ error: 'text must contain between 1 and 500 characters.' });
+  if (!(await Match.exists({ _id: req.params.id }))) return res.status(404).json({ error: 'Match not found.' });
+  const key = String(req.user._id);
+  const now = Date.now();
+  const recent = (chatWindows.get(`chat:${key}`) || []).filter((ts) => now - ts < CHAT_WINDOW_MS);
+  if (recent.length >= CHAT_LIMIT) {
+    res.set('Retry-After', String(Math.max(1, Math.ceil((CHAT_WINDOW_MS - (now - recent[0])) / 1000))));
+    return res.status(429).json({ error: 'Chat limit reached: maximum 5 messages in 10 seconds.' });
+  }
+  chatWindows.set(`chat:${key}`, [...recent, now]);
+  const moderation = await moderateChat(text);
+  if (!moderation.allowed) return res.status(moderation.status || 422).json({ error: moderation.reason });
+  const created = await ChatMessage.create({
+    matchId: req.params.id,
+    userId: req.user._id,
+    userName: req.user.name,
+    text,
+    ts: now
+  });
+  const message = publicMessage(created);
+  broadcast(req.params.id, { type: 'chat', message });
+  return res.status(201).json({ message });
+}));
+
+app.post('/api/matches/:id/ask', databaseReady, asyncRoute(async (req, res) => {
+  const question = typeof req.body?.question === 'string' ? req.body.question.trim() : '';
+  if (!question || question.length > 1000) return res.status(400).json({ error: 'question must contain between 1 and 1000 characters.' });
+  if (!isSupportedAsk(question)) return res.status(422).json({ error: 'I can only answer questions supported by this match’s stored score and ball data.' });
+  const data = await getMatchAndBalls(req.params.id);
+  if (!data) return res.status(404).json({ error: 'Match not found.' });
+  const match = presentMatch(data.match, data.balls);
+  const storedFacts = {
+    match,
+    inningsSummaries: data.match.inningsSummaries || [],
+    balls: data.balls.map(publicBall)
+  };
+  const deterministicAnswer = buildLocalAnswer(question, data.match, data.balls);
+  const config = getAiConfig();
+  if (!config.configured) return res.json({ answer: deterministicAnswer });
+  const result = await generateWithProvider(config, {
+    prompt: JSON.stringify({ question, storedFacts }),
+    system: 'Answer only with facts present in the complete supplied stored match metadata, innings summaries, and ball records. If the requested fact is unavailable, say so. Do not invent names or numbers and do not use outside knowledge.',
+    jsonMode: false,
+    useSearchGrounding: false
+  });
+  if (result.status !== 200) return res.json({ answer: deterministicAnswer });
+  if (!isGroundedAskAnswer(result.text, storedFacts, deterministicAnswer)) return res.json({ answer: deterministicAnswer });
+  return res.json({ answer: result.text.trim() });
+}));
+
+function broadcast(matchId, message) {
+  const sockets = socketsByMatch.get(matchId);
+  if (!sockets) return;
+  for (const socket of sockets) {
+    if (socket.readyState !== WebSocket.OPEN) continue;
+    if (socket.replaying) {
+      socket.pending.push(message);
+      continue;
+    }
+    if (message.type === 'ball') {
+      if (message.seq <= socket.lastSent) continue;
+      socket.lastSent = message.seq;
+    }
+    socket.send(JSON.stringify(message));
+  }
+}
+
+async function scoreCompletedOver(match, ball) {
+  const over = ball.overNumber + 1;
+  const balls = await Ball.find({ matchId: match._id, innings: ball.innings, overNumber: ball.overNumber }).lean();
+  const actualRuns = balls.reduce((total, item) => total + item.totalRuns, 0);
+  const actualBucket = actualRuns <= 5 ? '0-5' : actualRuns <= 10 ? '6-10' : '11+';
+  const bucketOrder = ['0-5', '6-10', '11+'];
+  const predictions = await Prediction.find({ matchId: match._id, innings: ball.innings, over, status: 'pending' });
+  const scored = [];
+  for (const prediction of predictions) {
+    const diff = Math.abs(bucketOrder.indexOf(prediction.bucket) - bucketOrder.indexOf(actualBucket));
+    const points = diff === 0 ? 10 : diff === 1 ? 3 : 0;
+    const claimed = await Prediction.findOneAndUpdate(
+      { _id: prediction._id, status: 'pending' },
+      { $set: { status: 'scored', actualRuns, points } },
+      { returnDocument: 'after' }
+    );
+    if (!claimed) continue;
+    if (points === 10) {
+      await User.updateOne({ _id: prediction.userId }, { $inc: { points, exactHits: 1, streak: 1 } });
+    } else if (points === 3) {
+      await User.updateOne({ _id: prediction.userId }, { $inc: { points, closeHits: 1 }, $set: { streak: 0 } });
+    } else {
+      await User.updateOne({ _id: prediction.userId }, { $set: { streak: 0 } });
+    }
+    scored.push({
+      predictionId: String(prediction._id),
+      userId: String(prediction.userId),
+      pointsAwarded: points,
+      actualRuns
+    });
+  }
+  broadcast(match._id, {
+    type: 'prediction:score',
+    event: 'leaderboard:update',
+    matchId: match._id,
+    innings: ball.innings,
+    over,
+    actualRuns,
+    scoredCount: scored.length,
+    predictions: scored
+  });
+}
+
+async function completeInnings(match, balls, score) {
+  const summary = {
+    innings: match.innings,
+    team: match.battingTeam,
+    runs: score.runs,
+    wickets: score.wickets,
+    overs: score.overs,
+    completedAt: Date.now()
+  };
+  if (match.innings % 2 === 1) {
+    match.innings += 1;
+    match.target = score.runs + 1;
+    match.battingTeam = match.teams[1];
+    match.bowlingTeam = match.teams[0];
+    match.syncedOverLimit = 0;
+    match.inningsSummaries.push(summary);
+  } else {
+    match.innings += 1;
+    match.target = null;
+    match.battingTeam = match.teams[0];
+    match.bowlingTeam = match.teams[1];
+    match.syncedOverLimit = 0;
+    match.inningsSummaries.push(summary);
+  }
+  await match.save();
+  broadcast(match._id, { type: 'match', event: 'match:update', matchId: match._id, match: presentMatch(match, balls) });
+}
+
+async function generateCommentary(matchId, seq, ball) {
+  const config = getAiConfig();
+  if (!config.configured) return;
+  const result = await generateWithProvider(config, {
+    prompt: JSON.stringify({ ball }),
+    system: 'Write one concise, factual cricket broadcast sentence based only on the supplied ball fields. Do not invent events.',
+    jsonMode: false,
+    useSearchGrounding: false
+  });
+  if (result.status !== 200) return;
+  const commentary = result.text.slice(0, 500);
+  await Ball.updateOne({ matchId, seq }, { $set: { commentary } });
+  broadcast(matchId, { type: 'commentary', matchId, seq, commentary });
+}
+
+async function serializeMatch(matchId, action) {
+  const previous = matchLocks.get(matchId) || Promise.resolve();
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const current = previous.then(() => gate);
+  matchLocks.set(matchId, current);
+  await previous;
+  try {
+    return await action();
+  } finally {
+    release();
+    if (matchLocks.get(matchId) === current) matchLocks.delete(matchId);
+  }
+}
+
+async function simulateMatch(matchId, forceOutcome = 'random') {
+  return serializeMatch(matchId, async () => {
+    const match = await Match.findById(matchId);
+    if (!match || match.status !== 'live') {
+      const error = new Error('Match is not live.');
+      error.status = 404;
+      throw error;
+    }
+    const previousBalls = await Ball.find({ matchId }).sort({ seq: 1 }).lean();
+    const ball = makeBall({ match, balls: previousBalls, forceOutcome });
+    const sequence = await Match.findOneAndUpdate(
+      { _id: matchId },
+      { $inc: { lastSeq: 1 }, $set: { freeHit: match.freeHit } },
+      { returnDocument: 'after' }
+    );
+    ball.seq = sequence.lastSeq;
+    await Ball.create(ball);
+    match.lastSeq = sequence.lastSeq;
+
+    const currentInningsBalls = [...previousBalls, ball].filter((item) => item.innings === match.innings);
+    const stats = scoreBalls(currentInningsBalls, match.innings);
+    if (ball.isOverComplete) match.syncedOverLimit = ball.overNumber + 1;
+    await Match.updateOne({ _id: matchId }, { $set: { syncedOverLimit: match.syncedOverLimit } });
+
+    // Flush the committed delivery to listeners before optional commentary/scoring work.
+    broadcast(matchId, ballEvent(ball));
+    if (ball.isOverComplete) scoreCompletedOver(match, ball).catch((error) => console.error('Over scoring failed:', error.message));
+    generateCommentary(matchId, ball.seq, ball).catch((error) => console.error('Commentary generation failed:', error.message));
+
+    if (stats.wickets >= 10 || stats.legalBalls >= match.maxOvers * 6 || (match.innings % 2 === 0 && match.target && stats.runs >= match.target)) {
+      await completeInnings(match, [...previousBalls, ball], stats);
+    } else if (ball.isOverComplete) {
+      broadcast(matchId, {
+        type: 'match',
+        event: 'match:update',
+        matchId,
+        match: presentMatch(match, [...previousBalls, ball])
+      });
+    }
+    return { ball: publicBall(ball) };
+  });
+}
+
+app.post('/api/matches/:id/simulate', databaseReady, requireAuth, requireAdmin, asyncRoute(async (req, res) => {
+  const result = await simulateMatch(req.params.id, req.body?.forceOutcome || 'random');
+  return res.status(201).json(result);
+}));
+
+app.post('/api/simulate', databaseReady, requireAuth, requireAdmin, asyncRoute(async (req, res) => {
+  const result = await simulateMatch(typeof req.body?.matchId === 'string' ? req.body.matchId : 'demo', req.body?.forceOutcome || 'random');
+  return res.status(201).json(result);
+}));
+
+app.use('/api', (req, res) => res.status(404).json({ error: `API route not found: ${req.method} ${req.path}` }));
+
+app.use((error, req, res, next) => {
+  if (res.headersSent) return next(error);
+  if (error.type === 'entity.parse.failed') return res.status(400).json({ error: 'Request body must contain valid JSON.' });
+  if (error.type === 'entity.too.large') return res.status(413).json({ error: 'Request body is too large.' });
+  const status = Number.isInteger(error.status) && error.status >= 400 && error.status < 600 ? error.status : 500;
+  if (status === 500) console.error('Unhandled request error:', error.message);
+  return res.status(status).json({ error: status === 500 ? 'Internal server error.' : error.message });
+});
+
+app.use((req, res, next) => {
+  if (req.path === '/server.js') return res.sendStatus(404);
+  return next();
+});
+app.use(express.static(frontendPath));
+
+function setupWebSocket(server) {
+  const wss = new WebSocketServer({ noServer: true });
+  server.on('upgrade', (request, socket, head) => {
+    const url = new URL(request.url, 'http://localhost');
+    if (url.pathname !== '/ws') {
+      socket.destroy();
+      return;
+    }
+    const matchId = url.searchParams.get('matchId') || 'demo';
+    const sinceText = url.searchParams.get('since') || '0';
+    const since = Number(sinceText);
+    if (!Number.isSafeInteger(since) || since < 0) {
+      socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      ws.matchId = matchId;
+      ws.since = since;
+      ws.replaying = true;
+      ws.pending = [];
+      if (!socketsByMatch.has(matchId)) socketsByMatch.set(matchId, new Set());
+      socketsByMatch.get(matchId).add(ws);
+      wss.emit('connection', ws, request);
+    });
+  });
+
+  wss.on('connection', (ws) => {
+    const matchId = ws.matchId;
+    const deliver = (message) => {
+      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
+    };
+    Ball.find({ matchId, seq: { $gt: ws.since } }).sort({ seq: 1 }).lean()
+      .then((replay) => {
+        let lastSent = ws.since;
+        for (const ball of replay) {
+          if (ball.seq <= lastSent) continue;
+          deliver(ballEvent(ball));
+          lastSent = ball.seq;
+        }
+        const pendingBalls = ws.pending.filter((event) => event.type === 'ball').sort((a, b) => a.seq - b.seq);
+        const pendingEvents = ws.pending.filter((event) => event.type !== 'ball');
+        for (const event of pendingBalls) {
+          if (event.seq <= lastSent) continue;
+          deliver(event);
+          lastSent = event.seq;
+        }
+        for (const event of pendingEvents) deliver(event);
+        ws.pending = [];
+        ws.lastSent = lastSent;
+        ws.replaying = false;
+      })
+      .catch(() => {
+        deliver({ type: 'error', error: 'Could not replay match history.' });
+        ws.close(1011, 'Replay unavailable');
+      });
+    ws.on('close', () => {
+      const sockets = socketsByMatch.get(matchId);
+      sockets?.delete(ws);
+      if (sockets && sockets.size === 0) socketsByMatch.delete(matchId);
+    });
+  });
+
+  return { wss };
+}
+
+async function ensureDemoMatch() {
+  let match = await Match.findById('demo');
+  if (!match) {
+    match = await Match.create(DEMO_MATCH);
+    const balls = seedDemoBalls();
+    await Ball.insertMany(balls);
+  } else if (!(await Ball.exists({ matchId: 'demo' }))) {
+    const balls = seedDemoBalls();
+    await Ball.insertMany(balls);
+    await Match.updateOne({ _id: 'demo' }, { $set: { lastSeq: balls.length, syncedOverLimit: 2 } });
+  }
+
+  const storedBalls = await Ball.find({ matchId: 'demo' }).sort({ seq: 1 }).lean();
+  if (storedBalls.some((ball) => !ball.nextStriker || !ball.nextNonStriker)) {
+    const repairedBalls = reconcileBatterState(storedBalls, match);
+    const operations = repairedBalls.map((ball, index) => {
+      const $set = {
+        batter: ball.batter,
+        nextStriker: ball.nextStriker,
+        nextNonStriker: ball.nextNonStriker
+      };
+      if (ball.commentary !== storedBalls[index].commentary) $set.commentary = ball.commentary;
+      return {
+        updateOne: {
+          filter: { _id: storedBalls[index]._id },
+          update: { $set }
+        }
+      };
+    });
+    if (operations.length) await Ball.bulkWrite(operations);
+  }
+}
+
+function startSimulator() {
+  if (simulatorTimer) return;
+  const scheduleNextBall = () => {
+    simulatorTimer = setTimeout(async () => {
+      if (mongoose.connection.readyState === 1) {
+        try {
+          await simulateMatch('demo');
+        } catch (error) {
+          console.error('Demo simulator failed:', error.message);
+        }
+      }
+      scheduleNextBall();
+    }, SIMULATION_INTERVAL_MS);
+    simulatorTimer.unref?.();
+  };
+  scheduleNextBall();
+}
+
+async function startServer() {
+  if (require.main === module) require('dotenv').config({ path: path.join(__dirname, '.env') });
+  const port = Number(process.env.PORT) || 3000;
+  const server = http.createServer(app);
+  setupWebSocket(server);
+  server.listen(port, () => console.log(`Krikbuzz Live listening at http://localhost:${port}`));
+  const uri = (process.env.MONGODB_URI || '').trim();
+  if (!uri) {
+    console.error('MongoDB is unavailable: configure MONGODB_URI to enable persisted API routes.');
+    return server;
+  }
+  try {
+    await mongoose.connect(uri, { serverSelectionTimeoutMS: 5000 });
+    await ensureDemoMatch();
+    startSimulator();
+    console.log('MongoDB connected; demo match simulator started.');
+  } catch (error) {
+    console.error('MongoDB connection failed: unable to establish database connection.');
+  }
+  return server;
+}
+
+if (require.main === module) startServer();
+
+module.exports = {
+  app,
+  broadcast,
+  getAiConfig,
+  generateWithProvider,
+  setupWebSocket,
+  simulateMatch,
+  startServer
+};
