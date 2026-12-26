@@ -2,11 +2,6 @@
        KRIKBUZZ LIVE v2 — Server-backed Cricket Match Centre
        ========================================================================= */
 
-    if (typeof window === 'undefined' || typeof document === 'undefined') {
-      if (typeof module !== 'undefined') module.exports = {};
-      return;
-    }
-
     const STORAGE_KEY = 'krikbuzz_live_v2_state';
     const AUTH_KEY = 'krikbuzz_live_v2_token';
     const REMIND_KEY = 'krikbuzz_live_v2_reminders';

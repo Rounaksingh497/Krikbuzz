@@ -1,2 +1,4 @@
-// Set this to the Render service URL for Vercel; leave empty for same-origin hosting.
-window.KRIKBUZZ_API_BASE_URL = 'https://krikbuzz-tof8.onrender.com';
+// Local runs use the backend that serves this page. Other hosts (e.g. Vercel) use the Render service.
+window.KRIKBUZZ_API_BASE_URL = ['localhost', '127.0.0.1'].includes(window.location.hostname)
+  ? ''
+  : 'https://krikbuzz-tof8.onrender.com';

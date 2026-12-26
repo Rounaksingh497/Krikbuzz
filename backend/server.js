@@ -29,7 +29,7 @@ const providers = {
     endpoint: (model) => `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`
   },
   groq: {
-    defaultModel: 'llama-3.3-70b-versatile',
+    defaultModel: 'openai/gpt-oss-120b',
     endpoint: () => 'https://api.groq.com/openai/v1/chat/completions'
   },
   openrouter: {
@@ -295,6 +295,8 @@ async function generateWithProvider(config, { prompt, system, jsonMode, useSearc
       if (system) messages.push({ role: 'system', content: system });
       messages.push({ role: 'user', content: prompt });
       const body = { model: config.model, messages };
+      // Keep GPT-OSS reasoning short so replies are quick and use less of the rate limit.
+      if (config.providerName === 'groq' && config.model.startsWith('openai/gpt-oss')) body.reasoning_effort = 'low';
       if (jsonMode) body.response_format = { type: 'json_object' };
       response = await fetch(config.provider.endpoint(), {
         method: 'POST',
@@ -513,8 +515,8 @@ app.get('/api/matches/:id/balls', databaseReady, asyncRoute(async (req, res) => 
 
 app.get('/api/matches/:id/chat', databaseReady, asyncRoute(async (req, res) => {
   if (!(await Match.exists({ _id: req.params.id }))) return res.status(404).json({ error: 'Match not found.' });
-  const messages = await ChatMessage.find({ matchId: req.params.id }).sort({ ts: 1 }).limit(200).lean();
-  return res.json({ messages: messages.map(publicMessage) });
+  const messages = await ChatMessage.find({ matchId: req.params.id }).sort({ ts: -1 }).limit(200).lean();
+  return res.json({ messages: messages.reverse().map(publicMessage) });
 }));
 
 app.get('/api/matches/:id/predictions', databaseReady, requireAuth, asyncRoute(async (req, res) => {
@@ -653,8 +655,15 @@ app.post('/api/matches/:id/ask', databaseReady, asyncRoute(async (req, res) => {
   const config = getAiConfig();
   if (!config.configured) return res.json({ answer: deterministicAnswer });
   const result = await generateWithProvider(config, {
-    prompt: JSON.stringify({ question, storedFacts }),
-    system: 'Answer only with facts present in the complete supplied stored match metadata, innings summaries, and ball records. If the requested fact is unavailable, say so. Do not invent names or numbers and do not use outside knowledge.',
+    // Send a compact view: the full ball history exceeds provider token limits.
+    prompt: JSON.stringify({
+      question,
+      verifiedAnswer: deterministicAnswer,
+      match: { ...match, squads: undefined },
+      inningsSummaries: storedFacts.inningsSummaries,
+      recentBalls: storedFacts.balls.slice(-12).map(({ overLabel, batter, bowler, outcome }) => ({ overLabel, batter, bowler, outcome }))
+    }),
+    system: 'You answer cricket match questions. verifiedAnswer was computed from the full match record: restate it in one or two short plain-text sentences, using no numbers or names beyond it. Do not use outside knowledge.',
     jsonMode: false,
     useSearchGrounding: false
   });
@@ -753,7 +762,8 @@ async function completeInnings(match, balls, score) {
 
 async function generateCommentary(matchId, seq, ball) {
   const config = getAiConfig();
-  if (!config.configured) return;
+  // Spend AI quota only on key moments that somebody is watching.
+  if (!config.configured || !['W', '4', '6'].includes(ball.outcome) || !socketsByMatch.has(matchId)) return;
   const result = await generateWithProvider(config, {
     prompt: JSON.stringify({ ball }),
     system: 'Write one concise, factual cricket broadcast sentence based only on the supplied ball fields. Do not invent events.',
