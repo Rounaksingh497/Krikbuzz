@@ -2,6 +2,11 @@
        KRIKBUZZ LIVE v2 — Server-backed Cricket Match Centre
        ========================================================================= */
 
+    if (typeof window === 'undefined' || typeof document === 'undefined') {
+      if (typeof module !== 'undefined') module.exports = {};
+      return;
+    }
+
     const STORAGE_KEY = 'krikbuzz_live_v2_state';
     const AUTH_KEY = 'krikbuzz_live_v2_token';
     const REMIND_KEY = 'krikbuzz_live_v2_reminders';
@@ -19,7 +24,19 @@
       return API_BASE_URL ? `${API_BASE_URL}${path}` : path;
     }
 
-    localStorage.removeItem('krikbuzz_live_v2_ai_cfg');
+    const safeStorage = {
+      get(key) {
+        try { return window.localStorage.getItem(key); } catch { return null; }
+      },
+      set(key, value) {
+        try { window.localStorage.setItem(key, value); return true; } catch { return false; }
+      },
+      remove(key) {
+        try { window.localStorage.removeItem(key); return true; } catch { return false; }
+      }
+    };
+
+    safeStorage.remove('krikbuzz_live_v2_ai_cfg');
 
     // Stylized SVG team monograms
     const TEAM_BADGES = {
@@ -594,7 +611,7 @@
 
     function loadDB() {
       try {
-        const raw = localStorage.getItem(STORAGE_KEY);
+        const raw = safeStorage.get(STORAGE_KEY);
         if (raw) {
           const parsed = JSON.parse(raw);
           if (parsed && parsed.liveMatches && parsed.liveMatches.demo) return parsed;
@@ -606,11 +623,11 @@
     }
 
     function saveDB(st) {
-      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(st)); } catch {}
+      try { safeStorage.set(STORAGE_KEY, JSON.stringify(st)); } catch {}
     }
 
     let DB = loadDB();
-    let currentToken = localStorage.getItem(AUTH_KEY) || null;
+    let currentToken = safeStorage.get(AUTH_KEY) || null;
     let currentUser = currentToken ? DB.users.find(u => u.id === currentToken.split('.')[0]) || null : null;
 
     // UI State
@@ -646,7 +663,10 @@
     let chatTimestamps = [];
     let pushEnabled = false;
     let authMode = 'login';
-    let reminders = JSON.parse(localStorage.getItem(REMIND_KEY) || '{}');
+    let reminders = (() => {
+      try { return JSON.parse(safeStorage.get(REMIND_KEY) || '{}'); }
+      catch { return {}; }
+    })();
 
     // ==================== SERVER-CONFIGURED AI PROVIDER ====================
     let aiServerConfig = { configured: false, mode: 'simulated', provider: null, model: null };
@@ -1108,7 +1128,7 @@
     // ==================== NEWS MANAGEMENT ====================
     function getNewsRecord(dateStr) {
       try {
-        const parsed = JSON.parse(localStorage.getItem(NEWS_PREFIX + dateStr) || 'null');
+        const parsed = JSON.parse(safeStorage.get(NEWS_PREFIX + dateStr) || 'null');
         if (parsed && Array.isArray(parsed.items)) {
           return {
             items: parsed.items,
@@ -1128,7 +1148,7 @@
 
     function getNewsLastAttemptAt(dateStr) {
       try {
-        const stored = Number(localStorage.getItem(NEWS_ATTEMPT_PREFIX + dateStr));
+        const stored = Number(safeStorage.get(NEWS_ATTEMPT_PREFIX + dateStr));
         return Math.max(newsLastAttemptAt[dateStr] || 0, Number.isFinite(stored) ? stored : 0);
       } catch (error) {
         console.error('Could not read the last news attempt time:', error);
@@ -1138,7 +1158,7 @@
 
     function getNewsLastSuccessAt(dateStr) {
       try {
-        const stored = Number(localStorage.getItem(NEWS_SUCCESS_PREFIX + dateStr));
+        const stored = Number(safeStorage.get(NEWS_SUCCESS_PREFIX + dateStr));
         const cachedAt = getNewsRecord(dateStr).updatedAt;
         const lastSuccessAt = Math.max(newsLastSuccessAt[dateStr] || 0, Number.isFinite(stored) ? stored : 0, cachedAt);
         newsLastSuccessAt[dateStr] = lastSuccessAt;
@@ -1248,13 +1268,13 @@
     }
 
     function saveNewsEdition(date, items, sources, updatedAt = Date.now()) {
-      localStorage.setItem(NEWS_PREFIX + date, JSON.stringify({ items, updatedAt, sources }));
+      safeStorage.set(NEWS_PREFIX + date, JSON.stringify({ items, updatedAt, sources }));
       if (date !== getIndiaDate()) return;
       newsLastAttemptAt[date] = updatedAt;
       newsLastSuccessAt[date] = updatedAt;
       try {
-        localStorage.setItem(NEWS_SUCCESS_PREFIX + date, String(updatedAt));
-        localStorage.setItem(NEWS_ATTEMPT_PREFIX + date, String(updatedAt));
+        safeStorage.set(NEWS_SUCCESS_PREFIX + date, String(updatedAt));
+        safeStorage.set(NEWS_ATTEMPT_PREFIX + date, String(updatedAt));
       } catch (error) {
         console.error('Could not persist the successful news refresh time:', error);
       }
@@ -1292,7 +1312,7 @@
       newsRefreshInFlight = true;
       newsLastAttemptAt[dateRequested] = Date.now();
       try {
-        localStorage.setItem(NEWS_ATTEMPT_PREFIX + dateRequested, String(newsLastAttemptAt[dateRequested]));
+        safeStorage.set(NEWS_ATTEMPT_PREFIX + dateRequested, String(newsLastAttemptAt[dateRequested]));
       } catch (error) {
         console.error('Could not persist the last news attempt time:', error);
       }
@@ -2032,7 +2052,7 @@
     function closePreviewModal() { document.getElementById('previewModal').classList.add('hidden'); }
     function toggleReminder(id) {
       reminders[id] = !reminders[id];
-      localStorage.setItem(REMIND_KEY, JSON.stringify(reminders));
+      safeStorage.set(REMIND_KEY, JSON.stringify(reminders));
       openPreviewModal(id);
       showToast(reminders[id] ? 'Match reminder saved!' : 'Reminder removed.', 'gold');
     }
@@ -2059,7 +2079,7 @@
       if (!isSuccessfulApiResponse(res)) { err.textContent = res.data.error; err.classList.remove('hidden'); return; }
       err.classList.add('hidden');
       currentToken = res.data.token; currentUser = res.data.user;
-      localStorage.setItem(AUTH_KEY, currentToken);
+      safeStorage.set(AUTH_KEY, currentToken);
       try {
         await refreshPredictionData('demo');
       } catch (error) {
@@ -2068,7 +2088,7 @@
       updateAuthUI(); closeAuthModal(); renderAll();
       showToast(`Signed in as ${currentUser.name} (${currentUser.role.toUpperCase()})`, 'emerald');
     }
-    function logoutUser() { currentUser = null; currentToken = null; localStorage.removeItem(AUTH_KEY); updateAuthUI(); closeAuthModal(); renderAll(); }
+    function logoutUser() { currentUser = null; currentToken = null; safeStorage.remove(AUTH_KEY); updateAuthUI(); closeAuthModal(); renderAll(); }
     function updateAuthUI() {
       const btn = document.getElementById('authHeaderText');
       if (currentUser) {
@@ -2232,7 +2252,7 @@
         } else if (sessionResult.status === 401) {
           currentToken = null;
           currentUser = null;
-          localStorage.removeItem(AUTH_KEY);
+          safeStorage.remove(AUTH_KEY);
         } else {
           throw new Error(sessionResult.data.error || 'Could not verify the current account.');
         }

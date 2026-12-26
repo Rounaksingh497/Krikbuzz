@@ -60,15 +60,21 @@ const app = express();
 function isAllowedFrontendOrigin(origin, requestHost) {
   if (!origin) return true;
   try {
-    if (new URL(origin).host.toLowerCase() === String(requestHost || '').toLowerCase()) return true;
+    const requestOrigin = new URL(origin);
+    if (requestOrigin.host.toLowerCase() === String(requestHost || '').toLowerCase()) return true;
+    const configuredOrigins = (process.env.FRONTEND_ORIGIN || '')
+      .split(',')
+      .map((allowedOrigin) => {
+        try {
+          return new URL(allowedOrigin.trim()).origin;
+        } catch {
+          return '';
+        }
+      });
+    return configuredOrigins.includes(requestOrigin.origin);
   } catch {
     return false;
   }
-  return (process.env.FRONTEND_ORIGIN || '')
-    .split(',')
-    .map((allowedOrigin) => allowedOrigin.trim())
-    .filter(Boolean)
-    .includes(origin);
 }
 
 app.use((req, res, next) => {

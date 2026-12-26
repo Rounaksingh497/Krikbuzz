@@ -4,7 +4,7 @@ const { app } = require('../server');
 
 test('CORS allows configured frontend origin and rejects unconfigured origins', async (t) => {
   const previousOrigin = process.env.FRONTEND_ORIGIN;
-  process.env.FRONTEND_ORIGIN = 'https://krikbuzz.vercel.app';
+  process.env.FRONTEND_ORIGIN = 'https://krikbuzz.vercel.app/';
   const server = app.listen(0, '127.0.0.1');
   t.after(() => {
     if (previousOrigin === undefined) delete process.env.FRONTEND_ORIGIN;

@@ -3,6 +3,11 @@
        Single-file state store + BroadcastChannel('krikbuzz-live-v2')
        ========================================================================= */
 
+    if (typeof window === 'undefined' || typeof document === 'undefined') {
+      if (typeof module !== 'undefined') module.exports = {};
+      return;
+    }
+
     const STORAGE_KEY = 'krikbuzz_live_v2_state';
     const AUTH_KEY = 'krikbuzz_live_v2_token';
     const AI_CFG_KEY = 'krikbuzz_live_v2_ai_cfg';
@@ -11,6 +16,17 @@
     const TODAY_DATE = '2026-12-24';
 
     const bc = (typeof BroadcastChannel !== 'undefined') ? new BroadcastChannel('krikbuzz-live-v2') : null;
+    const safeStorage = {
+      get(key) {
+        try { return window.localStorage.getItem(key); } catch { return null; }
+      },
+      set(key, value) {
+        try { window.localStorage.setItem(key, value); return true; } catch { return false; }
+      },
+      remove(key) {
+        try { window.localStorage.removeItem(key); return true; } catch { return false; }
+      }
+    };
 
     // Stylized SVG team monograms
     const TEAM_COLORS = {
@@ -585,7 +601,7 @@
 
     function loadDB() {
       try {
-        const raw = localStorage.getItem(STORAGE_KEY);
+        const raw = safeStorage.get(STORAGE_KEY);
         if (raw) {
           const parsed = JSON.parse(raw);
           if (parsed && parsed.liveMatches && parsed.liveMatches.demo) return parsed;
@@ -597,11 +613,11 @@
     }
 
     function saveDB(st) {
-      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(st)); } catch {}
+      try { safeStorage.set(STORAGE_KEY, JSON.stringify(st)); } catch {}
     }
 
     let DB = loadDB();
-    let currentToken = localStorage.getItem(AUTH_KEY) || null;
+    let currentToken = safeStorage.get(AUTH_KEY) || null;
     let currentUser = currentToken ? DB.users.find(u => u.id === currentToken.split('.')[0]) || null : null;
 
     // UI State
@@ -634,11 +650,14 @@
     let chatTimestamps = [];
     let pushEnabled = false;
     let authMode = 'login';
-    let reminders = JSON.parse(localStorage.getItem(REMIND_KEY) || '{}');
+    let reminders = (() => {
+      try { return JSON.parse(safeStorage.get(REMIND_KEY) || '{}'); }
+      catch { return {}; }
+    })();
 
     // ==================== AI KEY CONFIG & DIRECT PROVIDER CALL ====================
     function getAiConfig() {
-      try { return JSON.parse(localStorage.getItem(AI_CFG_KEY) || 'null'); } catch { return null; }
+      try { return JSON.parse(safeStorage.get(AI_CFG_KEY) || 'null'); } catch { return null; }
     }
 
     async function callUserAI({ prompt, system = '', jsonMode = false, useSearchGrounding = false, timeoutMs = 15000 }) {
@@ -1250,7 +1269,7 @@
     // ==================== NEWS MANAGEMENT ====================
     function getNewsForDate(dateStr) {
       try {
-        const raw = localStorage.getItem(NEWS_PREFIX + dateStr);
+        const raw = safeStorage.get(NEWS_PREFIX + dateStr);
         if (raw) return JSON.parse(raw);
       } catch {}
       return dateStr === '2026-12-23' ? ARCHIVE_NEWS_2026_12_23 : DEFAULT_NEWS_2026_12_24;
@@ -1277,7 +1296,7 @@
       const filtered = newsCategory === 'All' ? items : items.filter(n => n.category === newsCategory);
       const badge = document.getElementById('newsSourceBadge');
       const cfg = getAiConfig();
-      const hasCustom = !!localStorage.getItem(NEWS_PREFIX + newsDate);
+      const hasCustom = !!safeStorage.get(NEWS_PREFIX + newsDate);
       badge.textContent = hasCustom && cfg?.key ? `Refreshed via ${cfg.provider.toUpperCase()}` : (newsDate === TODAY_DATE ? 'Pre-seeded Dec 24' : 'Archive Dec 23');
 
       const grid = document.getElementById('newsGrid');
@@ -1322,7 +1341,7 @@
           const parsed = JSON.parse(cleaned);
           const arr = Array.isArray(parsed) ? parsed : (parsed.items || parsed.news || []);
           if (arr.length >= 3) {
-            localStorage.setItem(NEWS_PREFIX + newsDate, JSON.stringify(arr.slice(0, 10)));
+            safeStorage.set(NEWS_PREFIX + newsDate, JSON.stringify(arr.slice(0, 10)));
             showToast(`Refreshed Top ${arr.length} daily cricket news via ${cfg.provider.toUpperCase()}!`, 'emerald');
             renderNewsGrid();
             return;
@@ -1799,13 +1818,13 @@
         key: document.getElementById('aiKeyInput').value.trim(),
         grounding: document.getElementById('aiGroundingCheckbox').checked
       };
-      localStorage.setItem(AI_CFG_KEY, JSON.stringify(cfg));
+      safeStorage.set(AI_CFG_KEY, JSON.stringify(cfg));
       updateAiHeaderUI();
       showToast('AI API key saved locally in browser!', 'emerald');
       closeAIKeyModal();
     }
     function removeAiConfig() {
-      localStorage.removeItem(AI_CFG_KEY);
+      safeStorage.remove(AI_CFG_KEY);
       document.getElementById('aiKeyInput').value = '';
       updateAiHeaderUI();
       showToast('API key removed. Using built-in engine.', 'slate');
@@ -1817,10 +1836,10 @@
       box.textContent = 'Testing connection...';
       // Temp save to test
       const tempCfg = { provider: document.getElementById('aiProviderSelect').value, model: document.getElementById('aiModelInput').value.trim(), key: document.getElementById('aiKeyInput').value.trim(), grounding: false };
-      const prev = localStorage.getItem(AI_CFG_KEY);
-      localStorage.setItem(AI_CFG_KEY, JSON.stringify(tempCfg));
+      const prev = safeStorage.get(AI_CFG_KEY);
+      safeStorage.set(AI_CFG_KEY, JSON.stringify(tempCfg));
       const res = await callUserAI({ prompt: 'Reply with OK', timeoutMs: 8000 });
-      if (prev) localStorage.setItem(AI_CFG_KEY, prev); else localStorage.removeItem(AI_CFG_KEY);
+      if (prev) safeStorage.set(AI_CFG_KEY, prev); else safeStorage.remove(AI_CFG_KEY);
       if (res.ok) {
         box.className = 'rounded-lg px-3 py-2 text-xs font-semibold bg-emeraldLive/15 border border-emeraldLive/40 text-emeraldLive';
         box.textContent = 'Connection verified! Ready to save.';
@@ -1857,7 +1876,7 @@
     function closePreviewModal() { document.getElementById('previewModal').classList.add('hidden'); }
     function toggleReminder(id) {
       reminders[id] = !reminders[id];
-      localStorage.setItem(REMIND_KEY, JSON.stringify(reminders));
+      safeStorage.set(REMIND_KEY, JSON.stringify(reminders));
       openPreviewModal(id);
       showToast(reminders[id] ? 'Match reminder saved!' : 'Reminder removed.', 'gold');
     }
@@ -1889,11 +1908,11 @@
       if (res.status >= 400) { err.textContent = res.data.error; err.classList.remove('hidden'); return; }
       err.classList.add('hidden');
       currentToken = res.data.token; currentUser = res.data.user;
-      localStorage.setItem(AUTH_KEY, currentToken);
+      safeStorage.set(AUTH_KEY, currentToken);
       updateAuthUI(); closeAuthModal(); renderAll();
       showToast(`Signed in as ${currentUser.name} (${currentUser.role.toUpperCase()})`, 'emerald');
     }
-    function logoutUser() { currentUser = null; currentToken = null; localStorage.removeItem(AUTH_KEY); updateAuthUI(); closeAuthModal(); renderAll(); }
+    function logoutUser() { currentUser = null; currentToken = null; safeStorage.remove(AUTH_KEY); updateAuthUI(); closeAuthModal(); renderAll(); }
     function updateAuthUI() {
       const btn = document.getElementById('authHeaderText');
       const strip = document.getElementById('adminStrip');
@@ -1968,22 +1987,24 @@
       updateAiHeaderUI();
     }
 
-    // Keyboard Escape closes modals
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') {
-        closeAIKeyModal(); closeAuthModal(); closePreviewModal(); closeNewsModal(); closeMoreSheet();
-      }
-    });
+    if (typeof document !== 'undefined' && typeof window !== 'undefined') {
+      // Keyboard Escape closes modals
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          closeAIKeyModal(); closeAuthModal(); closePreviewModal(); closeNewsModal(); closeMoreSheet();
+        }
+      });
 
-    // Offline detector
-    window.addEventListener('offline', () => document.getElementById('networkOfflineBanner').classList.remove('hidden'));
-    window.addEventListener('online', () => document.getElementById('networkOfflineBanner').classList.add('hidden'));
+      // Offline detector
+      window.addEventListener('offline', () => document.getElementById('networkOfflineBanner').classList.remove('hidden'));
+      window.addEventListener('online', () => document.getElementById('networkOfflineBanner').classList.add('hidden'));
 
-    // ==================== BOOT ====================
-    window.addEventListener('DOMContentLoaded', () => {
-      renderAll();
-      scheduleNextSimTick();
-      setInterval(updateCountdownUI, 1000);
-      setInterval(updateChatQuota, 1000);
-      if (!navigator.onLine) document.getElementById('networkOfflineBanner').classList.remove('hidden');
-    });
+      // ==================== BOOT ====================
+      window.addEventListener('DOMContentLoaded', () => {
+        renderAll();
+        scheduleNextSimTick();
+        setInterval(updateCountdownUI, 1000);
+        setInterval(updateChatQuota, 1000);
+        if (!navigator.onLine) document.getElementById('networkOfflineBanner').classList.remove('hidden');
+      });
+    }
