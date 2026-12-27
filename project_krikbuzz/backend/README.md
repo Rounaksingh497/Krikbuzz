@@ -11,7 +11,7 @@ Node.js/Express backend with MongoDB persistence for users, the live `demo` matc
 
 The daily cricket briefing uses Gemini Google Search grounding when available, with live RSS headlines from ESPNcricinfo, BBC Sport, and The Guardian as a fallback. `GET /api/news?date=YYYY-MM-DD` returns current-date headlines and publisher links using India time. Briefings refresh successfully no more often than once every 8 hours; failed attempts retry after a 5-minute backoff. Each browser caches the dated edition; a new date gets a fresh edition.
 
-The demo match is seeded once, then its persisted simulator emits a ball every 5 seconds. Score and feed changes are applied incrementally in the browser rather than rebuilding the page. `GET /api/health` returns `{ "status": "ok" }`; API data routes return an explicit 503 while MongoDB is unavailable. WebSocket clients connect to `/ws?matchId=demo&since=<seq>`; historical balls are replayed in sequence before queued live events.
+The demo match is seeded once, then its persisted simulator emits a ball every 2.5 seconds. Score and feed changes are applied incrementally in the browser rather than rebuilding the page. `GET /api/health` returns `{ "status": "ok" }`; API data routes return an explicit 503 while MongoDB is unavailable. WebSocket clients connect to `/ws?matchId=demo&since=<seq>`; historical balls are replayed in sequence before queued live events.
 
 ## Render backend with Vercel frontend
 

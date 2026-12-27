@@ -7,6 +7,7 @@ const mongoose = require('mongoose');
 const { WebSocketServer, WebSocket } = require('ws');
 const {
   DEMO_MATCH,
+  DEMO_SQUADS,
   buildLocalAnswer,
   isGroundedAskAnswer,
   isSupportedAsk,
@@ -51,7 +52,7 @@ const AI_REQUEST_LIMIT = 30;
 const AI_REQUEST_WINDOW_MS = 60_000;
 const CHAT_LIMIT = 5;
 const CHAT_WINDOW_MS = 10_000;
-const SIMULATION_INTERVAL_MS = 5000;
+const SIMULATION_INTERVAL_MS = 2500;
 const DEMO_BATTERS = ['Abhishek Sharma', 'Shubman Gill', 'Suryakumar Yadav', 'Tilak Varma'];
 const DEMO_BOWLERS = ['Maheesh Theekshana', 'Matheesha Pathirana', 'Wanindu Hasaranga', 'Nuwan Thushara'];
 let simulatorTimer;
@@ -401,7 +402,7 @@ function publicMessage(message) {
 async function getMatchAndBalls(matchId) {
   const match = await Match.findById(matchId);
   if (!match) return null;
-  const balls = await Ball.find({ matchId }).sort({ seq: 1 }).lean();
+  const balls = await Ball.find({ matchId, archived: { $ne: true } }).sort({ seq: 1 }).lean();
   return { match, balls };
 }
 
@@ -509,7 +510,7 @@ app.get('/api/matches/:id/balls', databaseReady, asyncRoute(async (req, res) => 
   const since = req.query.since === undefined ? 0 : Number(req.query.since);
   if (!Number.isSafeInteger(since) || since < 0) return res.status(400).json({ error: 'since must be a non-negative sequence number.' });
   if (!(await Match.exists({ _id: req.params.id }))) return res.status(404).json({ error: 'Match not found.' });
-  const balls = await Ball.find({ matchId: req.params.id, seq: { $gt: since } }).sort({ seq: 1 }).lean();
+  const balls = await Ball.find({ matchId: req.params.id, seq: { $gt: since }, ...(since ? {} : { archived: { $ne: true } }) }).sort({ seq: 1 }).lean();
   return res.json({ balls: balls.map(publicBall) });
 }));
 
@@ -642,9 +643,10 @@ app.post('/api/matches/:id/chat', databaseReady, requireAuth, asyncRoute(async (
 app.post('/api/matches/:id/ask', databaseReady, asyncRoute(async (req, res) => {
   const question = typeof req.body?.question === 'string' ? req.body.question.trim() : '';
   if (!question || question.length > 1000) return res.status(400).json({ error: 'question must contain between 1 and 1000 characters.' });
-  if (!isSupportedAsk(question)) return res.status(422).json({ error: 'I can only answer questions supported by this match’s stored score and ball data.' });
   const data = await getMatchAndBalls(req.params.id);
   if (!data) return res.status(404).json({ error: 'Match not found.' });
+  const direct = answerAboutPlayer(question, data.match, data.balls) || (isSupportedAsk(question) ? null : REFUSAL);
+  if (direct) return res.json({ answer: direct });
   const match = presentMatch(data.match, data.balls);
   const storedFacts = {
     match,
@@ -672,7 +674,49 @@ app.post('/api/matches/:id/ask', databaseReady, asyncRoute(async (req, res) => {
   return res.json({ answer: result.text.trim() });
 }));
 
+const REFUSAL = 'I cannot answer that from the recorded match data.';
+function answerAboutPlayer(question, match, balls) {
+  const q = question.toLowerCase();
+  const squads = Object.values(DEMO_SQUADS);
+  const names = [...new Set(squads.flatMap((s) => [...s.batters, ...s.bowlers]))];
+  const found = names.filter((n) => q.includes(n.toLowerCase()));
+  const hits = found.length ? found : names.filter((n) => n.toLowerCase().split(' ').some((part) => new RegExp(`\\b${part}\\b`).test(q)));
+  if (hits.length > 1) return `Please give the full name: ${hits.join(' or ')}.`;
+  if (!hits.length) {
+    const who = question.match(/\b(?:has|did|does|is|of|by)\s+([A-Z][a-z]+)/);
+    return who && !['India', 'Sri', 'The'].includes(who[1]) ? REFUSAL : null;
+  }
+  const name = hits[0];
+  if (/\b(age|born|career|average|salary|captain)\b/.test(q)) return REFUSAL;
+  const faced = balls.filter((b) => b.batter === name);
+  const bowled = balls.filter((b) => b.bowler === name);
+  if (/wicket|bowl|econom|conceded/.test(q) && bowled.length) {
+    return `${name} has ${bowled.filter((b) => b.isWicket).length} wicket(s) for ${bowled.reduce((t, b) => t + b.totalRuns, 0)} runs from ${bowled.filter((b) => b.isLegal).length} balls.`;
+  }
+  if (!faced.length) return `${name} has no recorded deliveries for that in this match.`;
+  const runs = faced.reduce((t, b) => t + b.batRuns, 0);
+  const legal = faced.filter((b) => b.isLegal || b.batRuns).length;
+  return `${name} has ${runs} runs from ${legal} balls (${faced.filter((b) => b.batRuns === 4).length} fours, ${faced.filter((b) => b.batRuns === 6).length} sixes, strike rate ${legal ? (runs * 100 / legal).toFixed(1) : '0.0'}).`;
+}
+
+let redisPub = null;
 function broadcast(matchId, message) {
+  if (redisPub) redisPub.publish('krikbuzz', JSON.stringify({ matchId, message })).catch(() => deliverLocal(matchId, message));
+  else deliverLocal(matchId, message);
+}
+
+async function connectRedis() {
+  if (!process.env.REDIS_URL) return;
+  const { createClient } = require('redis');
+  const pub = createClient({ url: process.env.REDIS_URL });
+  const sub = pub.duplicate();
+  for (const client of [pub, sub]) client.on('error', (error) => console.error('Redis:', error.message));
+  await Promise.all([pub.connect(), sub.connect()]);
+  await sub.subscribe('krikbuzz', (raw) => { const { matchId, message } = JSON.parse(raw); deliverLocal(matchId, message); });
+  redisPub = pub;
+}
+
+function deliverLocal(matchId, message) {
   const sockets = socketsByMatch.get(matchId);
   if (!sockets) return;
   for (const socket of sockets) {
@@ -691,7 +735,7 @@ function broadcast(matchId, message) {
 
 async function scoreCompletedOver(match, ball) {
   const over = ball.overNumber + 1;
-  const balls = await Ball.find({ matchId: match._id, innings: ball.innings, overNumber: ball.overNumber }).lean();
+  const balls = await Ball.find({ matchId: match._id, innings: ball.innings, overNumber: ball.overNumber, archived: { $ne: true } }).lean();
   const actualRuns = balls.reduce((total, item) => total + item.totalRuns, 0);
   const actualBucket = actualRuns <= 5 ? '0-5' : actualRuns <= 10 ? '6-10' : '11+';
   const bucketOrder = ['0-5', '6-10', '11+'];
@@ -760,17 +804,48 @@ async function completeInnings(match, balls, score) {
   broadcast(match._id, { type: 'match', event: 'match:update', matchId: match._id, match: presentMatch(match, balls) });
 }
 
+// Loop forever: archive the finished game. lastSeq is never reset, so seq keeps increasing.
+async function restartDemo(match) {
+  await Ball.deleteMany({ matchId: match._id, archived: true });
+  await Ball.updateMany({ matchId: match._id }, { $set: { archived: true } });
+  await Prediction.deleteMany({ matchId: match._id });
+  match.set({ innings: 1, battingTeam: match.teams[0], bowlingTeam: match.teams[1], target: null, syncedOverLimit: 0, freeHit: false, inningsSummaries: [] });
+  await match.save();
+}
+
+async function summariseInnings(matchId, innings, balls, score) {
+  const best = (key, value) => {
+    const totals = {};
+    for (const ball of balls) totals[ball[key]] = (totals[ball[key]] || 0) + value(ball);
+    return Object.entries(totals).sort((a, b) => b[1] - a[1])[0];
+  };
+  const [batter, runs] = best('batter', (b) => b.batRuns);
+  const [bowler, wickets] = best('bowler', (b) => (b.isWicket ? 1 : 0));
+  const highlights = [`Total ${score.runs}/${score.wickets} in ${score.overs} overs`, `${batter} top scored with ${runs}`, `${bowler} took ${wickets} wicket(s)`];
+  let text = highlights.join('. ') + '.';
+  const config = getAiConfig();
+  if (config.configured) {
+    const result = await generateWithProvider(config, { prompt: JSON.stringify(highlights), system: 'Summarise this cricket innings in two sentences using only these three highlights.' });
+    if (result.status === 200) text = result.text.slice(0, 500);
+  }
+  await Match.updateOne({ _id: matchId, 'inningsSummaries.innings': innings }, { $set: { 'inningsSummaries.$.highlights': highlights, 'inningsSummaries.$.text': text } });
+  broadcast(matchId, { type: 'summary', matchId, innings, highlights, text });
+}
+
+let commentaryPausedUntil = 0;
 async function generateCommentary(matchId, seq, ball) {
   const config = getAiConfig();
-  // Spend AI quota only on key moments that somebody is watching.
-  if (!config.configured || !['W', '4', '6'].includes(ball.outcome) || !socketsByMatch.has(matchId)) return;
+  // Every ball gets a line. The template line is already live; AI replaces it without blocking the feed.
+  if (!config.configured || Date.now() < commentaryPausedUntil || (!redisPub && !socketsByMatch.has(matchId))) return;
+  // A separate model keeps commentary from using up the quota that moderation needs.
+  if (config.providerName === 'groq') config.model = process.env.AI_COMMENTARY_MODEL || 'openai/gpt-oss-20b';
   const result = await generateWithProvider(config, {
-    prompt: JSON.stringify({ ball }),
+    prompt: JSON.stringify({ over: ball.overLabel, batter: ball.batter, bowler: ball.bowler, outcome: ball.outcome, runs: ball.totalRuns, wicket: ball.isWicket }),
     system: 'Write one concise, factual cricket broadcast sentence based only on the supplied ball fields. Do not invent events.',
     jsonMode: false,
     useSearchGrounding: false
   });
-  if (result.status !== 200) return;
+  if (result.status !== 200) { commentaryPausedUntil = Date.now() + 30000; return; }
   const commentary = result.text.slice(0, 500);
   await Ball.updateOne({ matchId, seq }, { $set: { commentary } });
   broadcast(matchId, { type: 'commentary', matchId, seq, commentary });
@@ -799,7 +874,8 @@ async function simulateMatch(matchId, forceOutcome = 'random') {
       error.status = 404;
       throw error;
     }
-    const previousBalls = await Ball.find({ matchId }).sort({ seq: 1 }).lean();
+    if (match.innings > 2) await restartDemo(match);
+    const previousBalls = await Ball.find({ matchId, archived: { $ne: true } }).sort({ seq: 1 }).lean();
     const ball = makeBall({ match, balls: previousBalls, forceOutcome });
     const sequence = await Match.findOneAndUpdate(
       { _id: matchId },
@@ -817,11 +893,14 @@ async function simulateMatch(matchId, forceOutcome = 'random') {
 
     // Flush the committed delivery to listeners before optional commentary/scoring work.
     broadcast(matchId, ballEvent(ball));
-    if (ball.isOverComplete) scoreCompletedOver(match, ball).catch((error) => console.error('Over scoring failed:', error.message));
+    if (ball.isOverComplete) await scoreCompletedOver(match, ball).catch((error) => console.error('Over scoring failed:', error.message));
     generateCommentary(matchId, ball.seq, ball).catch((error) => console.error('Commentary generation failed:', error.message));
 
     if (stats.wickets >= 10 || stats.legalBalls >= match.maxOvers * 6 || (match.innings % 2 === 0 && match.target && stats.runs >= match.target)) {
+      const ended = match.innings;
       await completeInnings(match, [...previousBalls, ball], stats);
+      summariseInnings(matchId, ended, currentInningsBalls, stats).catch((error) => console.error('Summary failed:', error.message));
+      if (ended >= 2) await restartDemo(match);
     } else if (ball.isOverComplete) {
       broadcast(matchId, {
         type: 'match',
@@ -898,7 +977,7 @@ function setupWebSocket(server) {
     const deliver = (message) => {
       if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
     };
-    Ball.find({ matchId, seq: { $gt: ws.since } }).sort({ seq: 1 }).lean()
+    Ball.find({ matchId, seq: { $gt: ws.since }, ...(ws.since ? {} : { archived: { $ne: true } }) }).sort({ seq: 1 }).lean()
       .then((replay) => {
         let lastSent = ws.since;
         for (const ball of replay) {
@@ -984,6 +1063,7 @@ function startSimulator() {
 }
 
 async function startServer() {
+  await connectRedis().catch((error) => console.error('Redis unavailable:', error.message));
   if (require.main === module) require('dotenv').config({ path: path.join(__dirname, '.env') });
   const port = Number(process.env.PORT) || 3000;
   const server = http.createServer(app);
@@ -997,7 +1077,7 @@ async function startServer() {
   try {
     await mongoose.connect(uri, { serverSelectionTimeoutMS: 5000 });
     await ensureDemoMatch();
-    startSimulator();
+    if (process.env.SIMULATOR !== 'off') startSimulator();
     console.log('MongoDB connected; demo match simulator started.');
   } catch (error) {
     console.error('MongoDB connection failed: unable to establish database connection.');

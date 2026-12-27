@@ -27,7 +27,9 @@ const BATTERS = [
   'Axar Patel',
   'Shivam Dube',
   'Arshdeep Singh',
-  'Varun Chakaravarthy'
+  'Varun Chakaravarthy',
+  'Sanju Samson',
+  'Prince Yadav'
 ];
 const BOWLERS = ['Maheesh Theekshana', 'Matheesha Pathirana', 'Wanindu Hasaranga', 'Nuwan Thushara'];
 const DEMO_SQUADS = Object.freeze({

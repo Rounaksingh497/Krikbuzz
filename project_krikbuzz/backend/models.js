@@ -53,7 +53,8 @@ const ballSchema = new mongoose.Schema({
   speedKmh: { type: Number, required: true },
   commentary: { type: String, default: '' },
   ts: { type: Number, required: true },
-  dismissalText: { type: String, default: '' }
+  dismissalText: { type: String, default: '' },
+  archived: { type: Boolean, default: false }
 }, { versionKey: false });
 ballSchema.index({ matchId: 1, seq: 1 }, { unique: true });
 ballSchema.index({ matchId: 1, innings: 1, overNumber: 1, seq: 1 });
