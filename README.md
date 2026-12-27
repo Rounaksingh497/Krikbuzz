@@ -6,7 +6,7 @@ A real-time cricket match centre with AI. An always-running demo T20 (India vs S
 
 | Service | Link |
 |---|---|
-| Web app (Vercel) | `https://krikbuzz-frontend-d323.vercel.app` |
+| Web app (Vercel) | https://krikbuzz-frontend-d323.vercel.app |
 | API (Render) | https://krikbuzz-1-38wh.onrender.com |
 | Health check | https://krikbuzz-1-38wh.onrender.com/api/health |
 
