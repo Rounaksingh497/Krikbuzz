@@ -5,6 +5,7 @@ const {
   DEMO_MATCH,
   DEMO_SQUADS,
   buildLocalAnswer,
+  formatIndiaDateTime,
   isGroundedAskAnswer,
   isSupportedAsk,
   makeBall,
@@ -29,11 +30,19 @@ test('demo seed has ordered, client-ready deliveries and corresponding live meta
   assert.equal(balls[5].nextStriker, 'Shubman Gill');
   const match = presentMatch(DEMO_MATCH, balls);
   assert.equal(match.id, 'demo');
+  assert.equal(match.dateText, formatIndiaDateTime());
   assert.equal(match.lastSeq, 12);
   assert.equal(match.innings, 1);
   assert.equal(match.squads.IND.batters[1], 'Shubman Gill');
   assert.ok(match.score);
   assert.ok(match.scores.IND);
+});
+
+test('live demo date and time are formatted in India time', () => {
+  assert.equal(
+    formatIndiaDateTime(new Date('2026-12-27T04:22:00.000Z')),
+    '27/12/2026 · 9:52 AM IST'
+  );
 });
 
 test('score counts legal deliveries and includes extra runs', () => {
@@ -74,6 +83,43 @@ test('simulator keeps batter names aligned with strike changes, wickets, and tea
   const slDelivery = makeBall({ match: secondInnings, balls: [], forceOutcome: '0' });
   assert.equal(slDelivery.batter, DEMO_SQUADS.SL.batters[0]);
   assert.equal(slDelivery.bowler, DEMO_SQUADS.IND.bowlers[0]);
+});
+
+test('demo lineup names the seventh through ninth batters and resolves stored placeholders', () => {
+  assert.deepEqual(DEMO_SQUADS.IND.batters.slice(6, 9), [
+    'Shivam Dube', 'Arshdeep Singh', 'Varun Chakaravarthy'
+  ]);
+
+  const priorBalls = Array.from({ length: 5 }, (_, index) => ({
+    innings: 1,
+    isWicket: true,
+    nextStriker: index === 4 ? 'Batter 7' : 'Axar Patel',
+    nextNonStriker: 'Hardik Pandya',
+    totalRuns: 0
+  }));
+  const match = { ...DEMO_MATCH, lastSeq: 5, freeHit: false };
+  const seventhBatter = makeBall({
+    match,
+    balls: priorBalls,
+    forceOutcome: 'W'
+  });
+  assert.equal(seventhBatter.batter, 'Shivam Dube');
+  assert.equal(seventhBatter.nextStriker, 'Arshdeep Singh');
+
+  const eighthBatter = makeBall({
+    match,
+    balls: [...priorBalls, seventhBatter],
+    forceOutcome: 'W'
+  });
+  assert.equal(eighthBatter.batter, 'Arshdeep Singh');
+  assert.equal(eighthBatter.nextStriker, 'Varun Chakaravarthy');
+
+  const ninthBatter = makeBall({
+    match,
+    balls: [...priorBalls, seventhBatter, eighthBatter],
+    forceOutcome: '0'
+  });
+  assert.equal(ninthBatter.batter, 'Varun Chakaravarthy');
 });
 
 test('legacy ball history is repaired into a consistent striker sequence', () => {

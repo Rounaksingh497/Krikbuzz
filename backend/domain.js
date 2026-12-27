@@ -18,7 +18,17 @@ const DEMO_MATCH = Object.freeze({
 });
 
 const DEMO_SEED_OUTCOMES = [1, 0, 4, 0, 1, 0, 0, 2, 1, 0, 4, 0];
-const BATTERS = ['Abhishek Sharma', 'Shubman Gill', 'Suryakumar Yadav', 'Tilak Varma', 'Hardik Pandya', 'Axar Patel'];
+const BATTERS = [
+  'Abhishek Sharma',
+  'Shubman Gill',
+  'Suryakumar Yadav',
+  'Tilak Varma',
+  'Hardik Pandya',
+  'Axar Patel',
+  'Shivam Dube',
+  'Arshdeep Singh',
+  'Varun Chakaravarthy'
+];
 const BOWLERS = ['Maheesh Theekshana', 'Matheesha Pathirana', 'Wanindu Hasaranga', 'Nuwan Thushara'];
 const DEMO_SQUADS = Object.freeze({
   IND: {
@@ -30,6 +40,22 @@ const DEMO_SQUADS = Object.freeze({
     bowlers: BOWLERS
   }
 });
+
+function formatIndiaDateTime(date = new Date()) {
+  const dateText = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric'
+  }).format(date);
+  const timeText = new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true
+  }).format(date).toUpperCase();
+  return `${dateText} · ${timeText} IST`;
+}
 
 function publicUser(user) {
   return {
@@ -118,6 +144,11 @@ function reconcileBatterState(balls, match) {
     }
     return repaired;
   });
+}
+
+function resolveBatterName(name, lineup) {
+  const placeholder = /^Batter (\d+)$/.exec(name || '');
+  return placeholder ? lineup[Number(placeholder[1]) - 1] || name : name;
 }
 
 function scoreBalls(balls, innings) {
@@ -213,7 +244,9 @@ function presentMatch(match, balls) {
     series: match.series,
     title: match.title,
     venue: match.venue,
-    dateText: match.dateText,
+    dateText: matchIdFrom(match) === 'demo' && match.status === 'live'
+      ? formatIndiaDateTime()
+      : match.dateText,
     teams: match.teams,
     squads: matchIdFrom(match) === 'demo' ? DEMO_SQUADS : undefined,
     maxOvers: match.maxOvers,
@@ -261,10 +294,10 @@ function makeBall({ match, balls, forceOutcome }) {
   outcome = String(outcome);
 
   const lastBall = inningsBalls[inningsBalls.length - 1];
-  const striker = lastBall?.nextStriker || lastBall?.batter || battingLineup[0];
-  const nonStriker = lastBall?.nextNonStriker
+  const striker = resolveBatterName(lastBall?.nextStriker || lastBall?.batter || battingLineup[0], battingLineup);
+  const nonStriker = resolveBatterName(lastBall?.nextNonStriker
     || battingLineup.find((name) => name !== striker)
-    || battingLineup[1];
+    || battingLineup[1], battingLineup);
   const batter = striker;
   const bowler = bowlingLineup[overNumber % bowlingLineup.length];
   const isLegal = outcome !== 'Wd' && outcome !== 'Nb';
@@ -393,6 +426,7 @@ module.exports = {
   DEMO_SQUADS,
   buildCommentary,
   buildLocalAnswer,
+  formatIndiaDateTime,
   isSupportedAsk,
   isGroundedAskAnswer,
   makeBall,

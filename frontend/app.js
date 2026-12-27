@@ -360,6 +360,7 @@
         series: 'New Zealand Tour of Australia 2026', title: 'AUS vs NZ — 3rd Test (Boxing Day)',
         venue: 'Melbourne Cricket Ground, Melbourne', dateText: 'Dec 26–30, 2026', kickoffIST: '5:00 AM IST (10:30 AM local)',
         kickoffIso: '2026-12-26T05:00:00+05:30',
+        endDateIso: '2026-12-30',
         teams: ['AUS', 'NZ'],
         preview: 'NZ jumped to #2 in the WTC standings after their Adelaide win. Mitchell Santner returns from a broken hand, while Steve Smith needs 69 runs to pass Ricky Ponting’s MCG Test tally.',
         pitchReport: 'Classic MCG drop-in pitch with crisp morning seam movement before flattening out on Days 2 & 3.',
@@ -370,6 +371,7 @@
         series: 'England Tour of South Africa 2026', title: 'SA vs ENG — 2nd Test (Boxing Day)',
         venue: 'SuperSport Park, Centurion', dateText: 'Dec 26–30, 2026', kickoffIST: '1:30 PM IST',
         kickoffIso: '2026-12-26T13:30:00+05:30',
+        endDateIso: '2026-12-30',
         teams: ['SA', 'ENG'],
         preview: 'England lead 1–0 after their 218-run Wanderers victory. South Africa look to bounce back on a lively Centurion surface.',
         pitchReport: 'High bounce and brisk carry expected throughout; pacers will dominate both new-ball spells.',
@@ -655,7 +657,6 @@
     let feedReconnectDelay = 1000;
     let liveSocket = null;
     let liveSocketMatchId = null;
-    let chatTimestamps = [];
     let pushEnabled = false;
     let authMode = 'login';
     let reminders = (() => {
@@ -788,13 +789,18 @@
         if (!bowlersMap[n]) bowlersMap[n] = { name: n, legalBalls: 0, r: 0, w: 0 };
         return bowlersMap[n];
       };
+      const resolveBatterName = (name) => {
+        const placeholder = /^Batter (\d+)$/.exec(name || '');
+        return placeholder ? battingSquad?.batters[Number(placeholder[1]) - 1] || name : name;
+      };
       if (battingSquad) {
         ensureBat(battingSquad.batters[0]);
         ensureBat(battingSquad.batters[1]);
       }
 
       for (const b of innBalls) {
-        const bt = ensureBat(b.batter);
+        const batterName = resolveBatterName(b.batter);
+        const bt = ensureBat(batterName);
         const bw = ensureBowl(b.bowler);
         const totalRuns = Number(b.totalRuns) || 0;
         const batRuns = Number(b.batRuns) || 0;
@@ -824,16 +830,16 @@
             : !/(run out|retired out|obstructing the field|timed out)/.test(dismissal);
           if (creditedToBowler) bw.w++;
           bt.out = b.dismissalText || `b ${b.bowler}`;
-          fow.push(`${wickets}-${runs} (${b.batter}, ${b.overLabel})`);
+          fow.push(`${wickets}-${runs} (${batterName}, ${b.overLabel})`);
         }
       }
 
       const overs = `${Math.floor(legalBalls / 6)}.${legalBalls % 6}`;
       const crr = legalBalls > 0 ? (runs / (legalBalls / 6)).toFixed(2) : '0.00';
       const lastBall = innBalls[innBalls.length - 1];
-      const strName = lastBall?.nextStriker || lastBall?.batter || battingSquad?.batters[0] || `${batTeam} Batter 1`;
+      const strName = resolveBatterName(lastBall?.nextStriker || lastBall?.batter || battingSquad?.batters[0] || `${batTeam} Batter 1`);
       const fallbackNonStriker = battingSquad?.batters.find(name => name !== strName);
-      const nstrName = lastBall?.nextNonStriker || fallbackNonStriker || (lastBall ? 'Partner (syncing)' : `${batTeam} Batter 2`);
+      const nstrName = resolveBatterName(lastBall?.nextNonStriker || fallbackNonStriker || (lastBall ? 'Partner (syncing)' : `${batTeam} Batter 2`));
       const currentOverIdx = Math.floor(legalBalls / 6);
       const bwName = bowlingSquad
         ? bowlingSquad.bowlers[currentOverIdx % bowlingSquad.bowlers.length]
@@ -860,27 +866,17 @@
     }
 
     function buildLiveScorecardInnings(match) {
-      const inningsNumbers = [...new Set((match.balls || []).map(ball => ball.innings))];
-      if (!inningsNumbers.includes(match.innings)) inningsNumbers.push(match.innings);
-      inningsNumbers.sort((a, b) => a - b);
-      return inningsNumbers.map(inningsNumber => {
-        const stats = computeStats(
-          match.balls,
-          match,
-          inningsNumber,
-          inningsNumber === match.innings ? match.syncedOverLimit : null
-        );
-        return {
-          team: stats.batTeam,
-          score: `${stats.runs}/${stats.wickets}`,
-          overs: stats.overs,
-          crr: stats.crr,
-          extras: `${stats.extras.total} (wd ${stats.extras.wd}, nb ${stats.extras.nb})`,
-          batters: stats.batters,
-          bowlers: stats.bowlers,
-          fow: stats.fow
-        };
-      });
+      const stats = computeStats(match.balls, match, match.innings, match.syncedOverLimit);
+      return [{
+        team: stats.batTeam,
+        score: `${stats.runs}/${stats.wickets}`,
+        overs: stats.overs,
+        crr: stats.crr,
+        extras: `${stats.extras.total} (wd ${stats.extras.wd}, nb ${stats.extras.nb})`,
+        batters: stats.batters,
+        bowlers: stats.bowlers,
+        fow: stats.fow
+      }];
     }
 
     function updateCountdownUI() {
@@ -922,7 +918,6 @@
           return;
         }
         if (message.type === 'ball') handleIncomingBall(message.ball || message);
-        else if (message.type === 'chat' && message.message) handleIncomingChat(message.message);
         else if (message.type === 'commentary') handleIncomingCommentary(message);
         else if (message.type === 'match' || message.type === 'innings') refreshLiveMatch(message.matchId);
         else if ((message.type === 'leaderboard' || message.type === 'prediction:score') && message.matchId) refreshPredictionData(message.matchId)
@@ -969,9 +964,10 @@
     }
 
     function handleIncomingChat(message) {
-      if (!DB.chats[message.matchId]) DB.chats[message.matchId] = [];
-      if (DB.chats[message.matchId].some(item => item.id === message.id)) return;
-      DB.chats[message.matchId].push(message);
+      const messages = getLocalChatMessages(message.matchId);
+      if (messages.some(item => item.id === message.id)) return;
+      messages.push(message);
+      saveDB(DB);
       if (message.matchId === activeMatchId && currentView === 'match') renderChatPanel();
     }
 
@@ -1477,17 +1473,42 @@
     function renderMatchesGrid() {
       const liveCards = Object.values(DB.liveMatches).map(m => {
         const st = computeStats(m.balls, m, m.innings);
-        return { kind: 'live', id: m.id, format: m.format, series: m.series, venue: m.venue, teams: m.teams, score: st, scoreLine: `${st.batTeam} ${st.runs}/${st.wickets} (${st.overs})`, sub: m.dateText, cta: 'Watch Live →' };
+        return { kind: 'live', id: m.id, format: m.format, series: m.series, venue: m.venue, teams: m.teams, score: st, scoreLine: `${st.batTeam} ${st.runs}/${st.wickets} (${st.overs})`, sub: m.dateText, cta: 'Full Scorecard →' };
       });
       const pastCards = PAST_MATCHES.map(m => ({ kind: 'past', id: m.id, format: m.format, series: m.series, venue: m.venue, teams: m.teams, scores: m.scores, sub: m.result, cta: 'Full Scorecard →' }));
-      const upCards = UPCOMING_MATCHES.map(m => ({ kind: 'upcoming', id: m.id, format: m.format, series: m.series, venue: m.venue, teams: m.teams, dateText: `${m.dateText} · ${m.kickoffIST}`, sub: m.preview, cta: 'Match Preview →' }));
+      const now = new Date();
+      const today = getIndiaDate(now);
+      const todayUtc = Date.parse(`${today}T00:00:00Z`);
+      const scheduleCards = UPCOMING_MATCHES.flatMap(m => {
+        const kickoffTime = Date.parse(m.kickoffIso);
+        const card = {
+          id: m.id, format: m.format, series: m.series, venue: m.venue, teams: m.teams,
+          sub: m.preview, cta: 'Match Preview →'
+        };
+        if (Number.isFinite(kickoffTime) && kickoffTime > now.getTime()) {
+          return [{ ...card, kind: 'upcoming', dateText: `${m.dateText} · ${m.kickoffIST}` }];
+        }
+        if (Number.isFinite(kickoffTime) && m.endDateIso && today <= m.endDateIso) {
+          const startDate = getIndiaDate(new Date(kickoffTime));
+          const dayNumber = Math.floor((todayUtc - Date.parse(`${startDate}T00:00:00Z`)) / 86400000) + 1;
+          const displayToday = today.split('-').reverse().join('/');
+          const displayEndDate = m.endDateIso.split('-').reverse().join('/');
+          return [{
+            ...card,
+            kind: 'in-progress',
+            dateText: `Day ${dayNumber} · ${displayToday} (through ${displayEndDate})`
+          }];
+        }
+        return [];
+      });
+      const upcomingCards = scheduleCards.filter(card => card.kind === 'upcoming');
 
-      let list = [...liveCards, ...pastCards, ...upCards];
+      let list = [...liveCards, ...pastCards, ...scheduleCards];
       const counts = {
         all: list.length,
         live: liveCards.length,
         past: pastCards.length,
-        upcoming: upCards.length
+        upcoming: upcomingCards.length
       };
       document.querySelectorAll('[data-mfilter]').forEach(button => {
         const filter = button.dataset.mfilter;
@@ -1506,7 +1527,9 @@
           ? `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black bg-crimsonLive/15 text-crimsonLive border border-crimsonLive/40"><span class="w-1.5 h-1.5 rounded-full bg-crimsonLive live-dot"></span>LIVE · DEMO</span>`
           : (c.kind === 'past'
             ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emeraldLive/15 text-emeraldLive border border-emeraldLive/30">RESULT</span>`
-            : `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-goldHit/15 text-goldHit border border-goldHit/30">UPCOMING</span>`);
+            : (c.kind === 'in-progress'
+              ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-cyanAI/15 text-cyanAI border border-cyanAI/30">IN PROGRESS · NO LIVE FEED</span>`
+              : `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-goldHit/15 text-goldHit border border-goldHit/30">UPCOMING</span>`));
 
         const scoreHtml = c.kind === 'live'
           ? `<div data-live-score="${escapeHtml(c.id)}" class="live-score-value text-base font-black text-white tabular-nums mt-2">${escapeHtml(c.scoreLine)}</div>`
@@ -1514,7 +1537,9 @@
             ? `<div class="space-y-1 mt-2 text-xs font-bold text-white tabular-nums">${c.teams.map(t => `<div class="flex justify-between"><span>${t}</span><span>${escapeHtml(c.scores[t] || '')}</span></div>`).join('')}</div>`
             : `<div class="text-xs font-bold text-goldHit mt-2 tabular-nums">${escapeHtml(c.dateText)}</div>`);
 
-        const clickAction = c.kind === 'upcoming' ? `openPreviewModal('${c.id}')` : `openMatch('${c.id}')`;
+        const clickAction = c.kind === 'upcoming' || c.kind === 'in-progress'
+          ? `openPreviewModal('${c.id}')`
+          : `openMatchScorecard('${c.id}')`;
 
         return `
           <div onclick="${clickAction}" role="button" tabindex="0" class="match-card snap-start cursor-pointer rounded-2xl bg-surface border border-slateline p-4 card-hover flex flex-col justify-between gap-2" style="--card-index:${animateCards ? index : 0}">
@@ -1662,12 +1687,17 @@
       navigateView('match');
       if (DB.liveMatches[id]) {
         connectLiveFeed();
-        Promise.all([refreshChatHistory(id), refreshPredictionData(id)])
+        Promise.all([refreshPredictionData(id)])
           .then(() => {
             if (activeMatchId === id && currentView === 'match') renderMatchCentre();
           })
           .catch(error => showToast(error.message, 'crimson'));
       }
+    }
+
+    function openMatchScorecard(id) {
+      openMatch(id);
+      switchMcTab('scorecard');
     }
 
     function jumpToNews() {
@@ -1831,6 +1861,7 @@
       if (!inningsArr.length) return;
       scorecardInnIdx = Math.min(scorecardInnIdx, inningsArr.length - 1);
       const tabsEl = document.getElementById('scInningsTabs');
+      tabsEl.classList.toggle('hidden', inningsArr.length <= 1);
       tabsEl.innerHTML = inningsArr.map((inn, idx) => `
         <button onclick="scorecardInnIdx=${idx}; renderMatchCentre()" class="px-3 py-1 rounded-md text-xs font-bold ${scorecardInnIdx === idx ? 'bg-surface text-emeraldLive' : 'text-slate-400 hover:text-white'}">${inn.team} (${inn.score})</button>`).join('');
 
@@ -1936,52 +1967,63 @@
     }
 
     // ==================== CHAT ====================
+    const DEMO_FAN_MESSAGES = [
+      { id: 'local-chat-3', userId: 'u_r3', userName: 'Rohan_MI', text: 'What a contest! India are keeping the pressure on.', ts: Date.now() - 65000 },
+      { id: 'local-chat-4', userId: 'u_r4', userName: 'Ananya_SRH', text: 'Come on India, finish this innings strong! 🔥', ts: Date.now() - 48000 },
+      { id: 'local-chat-5', userId: 'u_r5', userName: 'Rahul_SL', text: 'Sri Lanka need a quick wicket to get back in this.', ts: Date.now() - 32000 },
+      { id: 'local-chat-6', userId: 'u_r6', userName: 'Maya_Cricket', text: 'Who is your player of the match so far?', ts: Date.now() - 17000 }
+    ];
+
+    function getLocalChatMessages(matchId) {
+      if (!DB.chats) DB.chats = {};
+      if (!Array.isArray(DB.chats[matchId])) DB.chats[matchId] = [];
+      if (matchId === 'demo') {
+        const existingIds = new Set(DB.chats[matchId].map(message => message.id));
+        const newMessages = DEMO_FAN_MESSAGES.filter(message => !existingIds.has(message.id));
+        if (newMessages.length) {
+          DB.chats[matchId].push(...newMessages);
+          DB.chats[matchId].sort((a, b) => a.ts - b.ts);
+          saveDB(DB);
+        }
+      }
+      return DB.chats[matchId];
+    }
+
     function renderChatPanel() {
       const box = document.getElementById('chatMessagesBox');
-      const msgs = DB.chats[activeMatchId] || [];
+      const msgs = getLocalChatMessages(activeMatchId);
       box.innerHTML = msgs.length
         ? msgs.map(m => `
-          <div class="flex flex-col ${currentUser?.id === m.userId ? 'items-end' : 'items-start'}">
-            <div class="max-w-[85%] rounded-xl px-3 py-2 border ${currentUser?.id === m.userId ? 'bg-emeraldLive/15 border-emeraldLive/40' : 'bg-obsidian border-slateline'}">
+          <div class="flex flex-col ${m.userId === 'local-user' ? 'items-end' : 'items-start'}">
+            <div class="max-w-[85%] rounded-xl px-3 py-2 border ${m.userId === 'local-user' ? 'bg-emeraldLive/15 border-emeraldLive/40' : 'bg-obsidian border-slateline'}">
               <div class="flex items-center gap-2 mb-0.5"><span class="text-[10px] font-bold text-cyanAI">${escapeHtml(m.userName)}</span><span class="text-[9px] text-slate-500 tabular-nums">${new Date(m.ts).toLocaleTimeString([], { hour:'2-digit', minute:'2-digit' })}</span></div>
               <p class="text-xs text-slate-100">${escapeHtml(m.text)}</p>
             </div>
           </div>`).join('')
         : `<div class="text-center text-xs text-slate-500 py-8">Start the match banter!</div>`;
       box.scrollTop = box.scrollHeight;
-      updateChatQuota();
     }
 
-    function updateChatQuota() {
-      const now = Date.now();
-      chatTimestamps = chatTimestamps.filter(t => now - t < 10000);
-      const q = document.getElementById('chatQuotaBadge');
-      if (q) {
-        q.textContent = `${chatTimestamps.length} / 5 in 10s`;
-        q.className = chatTimestamps.length >= 5
-          ? 'px-2 py-0.5 rounded-md font-bold bg-crimsonLive/20 text-crimsonLive border border-crimsonLive/40'
-          : 'px-2 py-0.5 rounded-md font-bold bg-emeraldLive/15 text-emeraldLive border border-emeraldLive/30';
-      }
-    }
-
-    async function handleChatSend(e) {
+    function handleChatSend(e) {
       e.preventDefault();
       const input = document.getElementById('chatInput');
       const err = document.getElementById('chatErrorAlert');
       err.classList.add('hidden');
-      const res = await apiClient.request('POST', `/api/matches/${activeMatchId}/chat`, { text: input.value });
-      if (!isSuccessfulApiResponse(res)) {
+      const text = input.value.trim();
+      if (!text) {
         err.classList.remove('hidden');
-        err.textContent = `HTTP ${res.status}: ${res.data.error}`;
-      } else {
-        input.value = '';
-        chatTimestamps.push(Date.now());
-        handleIncomingChat(res.data.message);
-        if (res.data.moderationMode === 'local-fallback' || res.data.moderationMode === 'local') {
-          showToast('Chat is using local safety checks; AI moderation is unavailable.', 'gold');
-        }
+        err.textContent = 'Enter a message before sending.';
+        return;
       }
-      updateChatQuota();
+      input.value = '';
+      handleIncomingChat({
+        id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        matchId: activeMatchId,
+        userId: 'local-user',
+        userName: currentUser?.name || 'You',
+        text,
+        ts: Date.now()
+      });
     }
 
     // ==================== ASK + VOICE ====================
@@ -2223,12 +2265,6 @@
       }
     }
 
-    async function refreshChatHistory(matchId) {
-      const result = await apiClient.request('GET', `/api/matches/${encodeURIComponent(matchId)}/chat`);
-      if (result.status !== 200) throw new Error(result.data.error || 'Could not load fan chat.');
-      DB.chats[matchId] = result.data.messages || [];
-    }
-
     async function loadBackendState() {
       const matchesResult = await apiClient.request('GET', '/api/matches');
       if (matchesResult.status !== 200 || !Array.isArray(matchesResult.data.matches)) {
@@ -2256,8 +2292,7 @@
       }
 
       await Promise.all([
-        refreshPredictionData('demo'),
-        refreshChatHistory('demo')
+        refreshPredictionData('demo')
       ]);
       renderAll();
       connectLiveFeed();
@@ -2303,7 +2338,6 @@
         showToast(error.message, 'crimson');
       });
       setInterval(updateCountdownUI, 1000);
-      setInterval(updateChatQuota, 1000);
       setInterval(checkNewsSchedule, 30_000);
       if (!navigator.onLine) document.getElementById('networkOfflineBanner').classList.remove('hidden');
     });
